@@ -16,7 +16,7 @@ lockout; see below). Each accepts one method; another method is 405, an unknown 
 
 | Route | Answers |
 |---|---|
-| `POST /api/spock/wake` | `200 {"status":"sent"}`; `502 not_sent` (sealing or sending failed); `503 not_configured` |
+| `POST /api/spock/wake` | `200 {"status":"sent"}`; `400` invalid JSON or invalid PIN; `500 steps_missing_pin` (PIN given, steps have no `$PIN`); `502 not_sent` (sealing or sending failed); `503 not_configured` |
 | `GET /api/spock/status` | `200 {"windows":bool,"wsl":bool,"locked":true\|false\|null,"at":ms}` |
 | `POST /api/spock/start-wsl` | `200 started`; `409 windows_down`; `502 failed`; `503 not_configured` |
 
@@ -56,7 +56,8 @@ is up.
 
 ### SSH client
 
-The panel runs the `ssh` binary via `execFile` (no shell) with `-i SPOCK_SSH_KEY -p SPOCK_SSH_PORT
+The panel runs the `ssh` binary (the Docker image installs `openssh-client`; a bare-metal
+host needs `ssh` on `PATH`) via `execFile` (no shell) with `-i SPOCK_SSH_KEY -p SPOCK_SSH_PORT
 -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes
 -o UserKnownHostsFile=SPOCK_SSH_KNOWN_HOSTS SPOCK_SSH_USER@SPOCK_SSH_HOST <verb>`, killed after
 10 s. The verb is a constant (`lock-state` or `start-wsl`) chosen by the server, never user input.
@@ -81,7 +82,7 @@ keep in the config file.
 | `SPOCK_WIN_PROBE` | no | `100.70.41.116:445` | `host:port` probed by TCP connect for the **Windows** row. Invalid values fall back to the default. |
 | `SPOCK_SSH_HOST` | no | host part of `SPOCK_WIN_PROBE` | SSH host on SPOCK (Windows OpenSSH). |
 | `SPOCK_SSH_PORT` | no | `2222` | SSH port (22 is WSL's forward). |
-| `SPOCK_SSH_USER` | SSH | — | Windows account with the forced command. Empty: SSH off (`locked` is `null`, start-wsl 503). |
+| `SPOCK_SSH_USER` | SSH | — | Windows account that signs in on SPOCK and owns the `StartWSL` task; it gets the forced command. Empty: SSH off (`locked` is `null`, start-wsl 503). |
 | `SPOCK_SSH_KEY` | no | `$AGENT_HOME/data/spock-ssh-key` | Path to the private ed25519 key (0600, never in git). |
 | `SPOCK_SSH_KNOWN_HOSTS` | no | `$AGENT_HOME/data/spock-ssh-known-hosts` | Path to the pinned host key file (`StrictHostKeyChecking=yes`). |
 
@@ -172,31 +173,42 @@ One-time, manual setup on SPOCK (Windows) and foundation1 for the **Screen** row
    `SPOCK_SSH_KEY` path), mode 0600, never committed:
    `ssh-keygen -t ed25519 -N "" -C panel-spock -f data/spock-ssh-key`. Put the **public** key
    (`data/spock-ssh-key.pub`) in `C:\ProgramData\ssh\administrators_authorized_keys` if the
-   account is an administrator, or in the user's `%USERPROFILE%\.ssh\authorized_keys` otherwise.
+   account is an administrator (Windows OpenSSH then ignores `~/.ssh/authorized_keys`), or in
+   the user's `%USERPROFILE%\.ssh\authorized_keys` otherwise. sshd ignores
+   `administrators_authorized_keys` unless only Administrators and SYSTEM can access it, so in an
+   elevated prompt run:
+   `icacls C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant Administrators:F /grant SYSTEM:F`.
 3. **Forced command.** Add to `sshd_config` (at the end) and restart `sshd`:
 
    ```
    Match User <user>
-       ForceCommand powershell -NoProfile -File C:\spock\spock-ctl.ps1
+       ForceCommand powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\spock\spock-ctl.ps1
        PermitTTY no
        AllowTcpForwarding no
    ```
 
-   Set `SPOCK_SSH_USER=<user>` in `config/agent.conf`.
+   `-ExecutionPolicy Bypass` is required: the Windows client default policy (`Restricted`)
+   refuses to run any `.ps1`. Set `SPOCK_SSH_USER=<user>` in `config/agent.conf`. `<user>` is
+   the Windows account that signs in on SPOCK and owns the `StartWSL` task (WSL distributions
+   are per user), not a separate service account.
 4. **Script.** Copy [`docs/spock-ctl.ps1`](spock-ctl.ps1) to `C:\spock\spock-ctl.ps1`. It reads
    `$env:SSH_ORIGINAL_COMMAND`: `start-wsl` → `schtasks /run /tn StartWSL`; `lock-state` →
    `locked` if `LogonUI.exe` runs, else `unlocked`; anything else → exit 2 without running
    anything.
-5. **Task.** In Task Scheduler create task `StartWSL` whose action runs the existing WSL + panel
-   shortcut command, with "Run with highest privileges" and "Run only when user is logged on",
-   and no trigger (it runs on demand only, so no UAC prompt).
-6. **Host key.** On foundation1, record SPOCK's host key into the `SPOCK_SSH_KNOWN_HOSTS` path:
+5. **Task.** Signed in as `<user>`, create task `StartWSL` in Task Scheduler whose action runs
+   the existing WSL + panel shortcut command, with "Run only when user is logged on" (it runs
+   in that user's session, where their WSL lives) and "Run with highest privileges" (no UAC
+   prompt), and no trigger (it runs on demand only).
+6. **Host key.** On foundation1, record SPOCK's host key into the `SPOCK_SSH_KNOWN_HOSTS` path.
+   `<host>` must be exactly the host the panel connects to (`SPOCK_SSH_HOST`, default the host
+   part of `SPOCK_WIN_PROBE`) and the port 2222, so the stored `[<host>]:2222` entry matches:
    `ssh-keyscan -p 2222 <host> > data/spock-ssh-known-hosts`, then check it once with
    `ssh -i data/spock-ssh-key -p 2222 -o UserKnownHostsFile=data/spock-ssh-known-hosts <user>@<host> lock-state`.
 
 `data/` is relative to `$AGENT_HOME`; if you set `SPOCK_SSH_KEY` / `SPOCK_SSH_KNOWN_HOSTS`
-yourself, use absolute paths (the panel does not expand `$VAR`s in `agent.conf`). The token, the frame key and the SSH key are referenced
-here only by their `agent.conf` keys or file paths; never paste their values into docs or git.
+yourself, use absolute paths (the panel does not expand `$VAR`s in `agent.conf`). The token,
+the frame key and the SSH key are referenced here only by their `agent.conf` keys or file
+paths; never paste their values into docs or git.
 
 ## Known limitation: reachability is not Windows sign-in
 

@@ -83,7 +83,8 @@ MAX_MESSAGE_LENGTH=4096
 # "Start WSL + panel". Empty SPOCK_SSH_USER = SSH off. Host defaults to the SPOCK_WIN_PROBE host.
 # SPOCK_SSH_HOST=""
 # SPOCK_SSH_PORT=2222
-# SPOCK_SSH_USER="spock-user"
+# Windows account that signs in on SPOCK and owns the StartWSL task (WSL is per user).
+# SPOCK_SSH_USER=""
 # Private key and pinned host key paths (never commit them). Absolute paths (no $VAR
 # expansion); empty = $AGENT_HOME/data/spock-ssh-key and $AGENT_HOME/data/spock-ssh-known-hosts
 # SPOCK_SSH_KEY=""

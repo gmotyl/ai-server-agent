@@ -4,9 +4,11 @@
 # C:\ProgramData\ssh\sshd_config:
 #
 #   Match User <user>
-#       ForceCommand powershell -NoProfile -File C:\spock\spock-ctl.ps1
+#       ForceCommand powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\spock\spock-ctl.ps1
 #       PermitTTY no
 #       AllowTcpForwarding no
+#
+# -ExecutionPolicy Bypass is required: the Windows client default (Restricted) runs no .ps1.
 #
 # OpenSSH puts the command the client asked for in $env:SSH_ORIGINAL_COMMAND. Only two verbs
 # are accepted, by exact match after trimming whitespace; the value is never interpolated into
