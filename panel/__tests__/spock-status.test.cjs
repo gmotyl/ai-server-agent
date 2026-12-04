@@ -295,6 +295,38 @@ test('lock value is dropped while Windows is down', async () => {
   assert.equal(e.execFile.calls.length, 2);
 });
 
+test('lock-state run started before Windows went down is discarded', { timeout: 3000 }, async () => {
+  const e = make({ config: SSH_CFG, execFile: fakeExecFile(['hang', 'hang']) });
+  // Windows up: a lock-state run starts and hangs.
+  assert.equal((await e.prober.status()).locked, null);
+  assert.equal(e.execFile.calls.length, 1);
+
+  // Windows goes down while that run is still in flight.
+  e.net.mode = 'error';
+  e.clock.advance(1000);
+  const down = await e.prober.status();
+  assert.equal(down.windows, false);
+  assert.equal(down.locked, null);
+
+  // The old run now answers "locked"; it began before the outage, so it must not be kept.
+  e.execFile.pending[0](null, 'locked\n', '');
+  await ticks();
+
+  // Windows is back: the stale value is not served; a fresh run starts instead.
+  e.net.mode = 'connect';
+  e.clock.advance(1000);
+  const back = await e.prober.status();
+  assert.equal(back.windows, true);
+  assert.equal(back.locked, null);
+  assert.equal(e.execFile.calls.length, 2);
+  assert.equal((await e.prober.status()).locked, null);
+
+  // Only the fresh run's answer is reported.
+  e.execFile.pending[1](null, 'unlocked\n', '');
+  await ticks();
+  assert.equal((await e.prober.status()).locked, false);
+});
+
 test('no ssh call while Windows is down', async () => {
   const e = make({ config: SSH_CFG, net: fakeNet('error') });
   const s = await e.prober.status();

@@ -16,7 +16,7 @@ lockout; see below). Each accepts one method; another method is 405, an unknown 
 
 | Route | Answers |
 |---|---|
-| `POST /api/spock/wake` | `200 {"status":"sent"}`; `400` invalid JSON or invalid PIN; `500 steps_missing_pin` (PIN given, steps have no `$PIN`); `502 not_sent` (sealing or sending failed); `503 not_configured` |
+| `POST /api/spock/wake` | `200 {"status":"sent"}`; `400` invalid JSON or invalid PIN; `413` body over 1024 bytes; `415` `Content-Type` not `application/json`; `500 steps_missing_pin` (PIN given, steps have no `$PIN`); `502 not_sent` (sealing or sending failed); `503 not_configured` |
 | `GET /api/spock/status` | `200 {"windows":bool,"wsl":bool,"locked":true\|false\|null,"at":ms}` |
 | `POST /api/spock/start-wsl` | `200 started`; `409 windows_down`; `502 failed`; `503 not_configured` |
 
@@ -50,8 +50,11 @@ a 500. `locked` is `null` (unknown) when Windows is down, SSH is not configured,
 fails or times out.
 
 `locked` never blocks the status answer: it is served from the last known value while a refresh
-runs in the background, at most once every 5 s. So it is `null` on the first poll after the panel
-starts or after Windows was down, and shows the new value on a later poll.
+runs in the background, at most once every 5 s counted from when the previous run finished (not
+when it started). So it is `null` on the first poll after the panel starts or after Windows was
+down, and shows the new value on a later poll. A run that started before Windows went down is
+discarded, and a new run starts only once it settles, so after Windows returns `null` can last
+until that older in-flight run ends (up to the 10 s SSH timeout) plus the fresh run.
 
 ### Start WSL + panel
 

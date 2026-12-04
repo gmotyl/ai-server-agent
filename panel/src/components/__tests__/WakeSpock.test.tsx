@@ -171,8 +171,10 @@ describe('WakeSpock', () => {
     render(<WakeSpock />)
     await tick(0)
     const full = 'abcdefgh'
-    // a slow typer: pauses longer than a second between characters
+    // a slow typer: pauses longer than a second between characters; each char comes with a
+    // keydown, so committing on any key (not only Enter) would send a request here
     for (let i = 1; i <= full.length; i++) {
+      fireEvent.keyDown(screen.getByLabelText('Wake token'), { key: full[i - 1] })
       fill('Wake token', full.slice(0, i))
       await tick(1500)
     }
