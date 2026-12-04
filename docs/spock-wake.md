@@ -35,7 +35,9 @@ Two quick presses send two frames; the counter keeps them ordered and the waker 
 
 ### Status
 
-`GET /api/spock/status` (no body). The UI polls it every second while the tab is visible.
+`GET /api/spock/status` (no body). The UI polls it every second while the tab is visible. A
+token typed into the tab starts polling once you leave the field or press Enter (a token saved on
+the device applies at once), so typing never sends a failed attempt per pause.
 
 | Field | How | Cache |
 |---|---|---|
@@ -46,6 +48,10 @@ Two quick presses send two frames; the counter keeps them ordered and the waker 
 Each probe is single-flight, so many tabs cost one probe. A probe error is `false` / `null`, never
 a 500. `locked` is `null` (unknown) when Windows is down, SSH is not configured, or the SSH call
 fails or times out.
+
+`locked` never blocks the status answer: it is served from the last known value while a refresh
+runs in the background, at most once every 5 s. So it is `null` on the first poll after the panel
+starts or after Windows was down, and shows the new value on a later poll.
 
 ### Start WSL + panel
 
