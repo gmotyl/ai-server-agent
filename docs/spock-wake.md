@@ -139,8 +139,11 @@ The wake token (and PIN) must never cross the LAN in cleartext, so every request
 `Origin` of `https://…` or a localhost origin (`http://localhost`, `127.0.0.1`, `[::1]`);
 otherwise the route answers **403 `{"error":"https_required"}`**. A missing `Origin` is refused
 for POST (scripts must send one). Browsers omit `Origin` on a same-origin GET, so
-`GET /api/spock/status` without `Origin` is accepted when it carries `Sec-Fetch-Site: same-origin`
-(fetch metadata is sent only to secure origins). The UI disables the whole form when the page is
+`GET /api/spock/status` without `Origin` is accepted only when it carries both
+`Sec-Fetch-Site: same-origin` and a `Referer` whose origin passes the same check as `Origin`
+would (`https://` or localhost, and the request's own `Host`); fetch metadata alone does not
+prove the page was served over HTTPS. The panel sets no `Referrer-Policy`, so the browser default
+sends the full URL on same-origin requests. The UI disables the whole form when the page is
 not a secure context ("Wake SPOCK needs the HTTPS (tailnet) URL").
 
 Serve the panel over HTTPS on the tailnet from the NAS:
@@ -211,7 +214,14 @@ One-time, manual setup on SPOCK (Windows) and foundation1 for the **Screen** row
 6. **Host key.** On foundation1, record SPOCK's host key into the `SPOCK_SSH_KNOWN_HOSTS` path.
    `<host>` must be exactly the host the panel connects to (`SPOCK_SSH_HOST`, default the host
    part of `SPOCK_WIN_PROBE`) and the port 2222, so the stored `[<host>]:2222` entry matches:
-   `ssh-keyscan -p 2222 <host> > data/spock-ssh-known-hosts`, then check it once with
+   `ssh-keyscan -t ed25519 -p 2222 <host> > data/spock-ssh-known-hosts`.
+   `ssh-keyscan` does not authenticate the key, so verify it out of band before trusting it:
+   at SPOCK's local console run
+   `ssh-keygen -lf C:\ProgramData\ssh\ssh_host_ed25519_key.pub` and compare its `SHA256:…`
+   fingerprint with `ssh-keygen -lf data/spock-ssh-known-hosts` on foundation1. If they differ,
+   delete the file and stop. Alternatively, copy `ssh_host_ed25519_key.pub` from SPOCK over a
+   channel you trust and write the line `[<host>]:2222 ssh-ed25519 AAAA…` into the file by hand.
+   Then check it once with
    `ssh -i data/spock-ssh-key -p 2222 -o UserKnownHostsFile=data/spock-ssh-known-hosts <user>@<host> lock-state`.
 
 `data/` is relative to `$AGENT_HOME`; if you set `SPOCK_SSH_KEY` / `SPOCK_SSH_KNOWN_HOSTS`
