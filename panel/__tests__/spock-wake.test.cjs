@@ -71,10 +71,10 @@ function fakeEnv(over = {}) {
   return env;
 }
 
-function fakeReq({ method = 'POST', headers = {}, body = '', ip = '10.0.0.9' } = {}) {
+function fakeReq({ method = 'POST', headers = {}, body = '', ip = '10.0.0.9', url = '/api/spock/wake' } = {}) {
   const r = Readable.from(body ? [Buffer.from(body)] : []);
   r.method = method;
-  r.url = '/api/spock/wake';
+  r.url = url;
   r.headers = { host: 'foundation1:3000', origin: 'https://foundation1:3000', 'content-type': 'application/json', authorization: `Bearer ${TOKEN}`, ...headers };
   r.socket = { remoteAddress: ip };
   return r;
@@ -463,5 +463,142 @@ test('oversized body: client receives 413 over a real socket', async () => {
     assert.equal(env.sent.length, 0);
   } finally {
     srv.close();
+  }
+});
+
+// --- Status and start-wsl routes ---
+
+function fakeProber({ status, start } = {}) {
+  const p = { statusCalls: 0, startCalls: 0 };
+  p.status = async () => { p.statusCalls++; return status || { windows: true, wsl: false, locked: false, at: 123 }; };
+  p.startWsl = async () => { p.startCalls++; return { status: start || 'started' }; };
+  return p;
+}
+
+const STATUS = '/api/spock/status';
+const START = '/api/spock/start-wsl';
+
+test('wake without key or ESP_IP is not_configured (503)', async () => {
+  for (const config of [{ FRAME_KEY: '' }, { ESP_IP: '' }]) {
+    const env = fakeEnv({ config });
+    assert.equal((await env.waker.wake({})).status, 'not_configured');
+    const res = fakeRes();
+    await handlerFor(env)(fakeReq({ body: '{}' }), res);
+    assert.equal(res.status, 503, JSON.stringify(config));
+    assert.equal(JSON.parse(res.body).status, 'not_configured');
+    assert.equal(env.sent.length, 0);
+  }
+});
+
+test('status route returns the prober result', async () => {
+  const env = fakeEnv();
+  const prober = fakeProber({ status: { windows: true, wsl: true, locked: null, at: 42 } });
+  const res = fakeRes();
+  // no body and no Content-Type required
+  await handlerFor(env, { prober })(fakeReq({ method: 'GET', url: STATUS, headers: { 'content-type': undefined } }), res);
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), { windows: true, wsl: true, locked: null, at: 42 });
+  assert.equal(res.headers['cache-control'], 'no-store');
+  assert.equal(prober.statusCalls, 1);
+  assert.equal(env.sent.length, 0);
+  // same-origin GET without Origin is accepted on Sec-Fetch-Site evidence
+  const so = fakeRes();
+  await handlerFor(env, { prober })(fakeReq({ method: 'GET', url: `${STATUS}?t=1`, headers: { origin: undefined, 'sec-fetch-site': 'same-origin', 'content-type': undefined } }), so);
+  assert.equal(so.status, 200);
+  // no prober wired: 503 not_configured, no crash
+  const none = fakeRes();
+  await handlerFor(env)(fakeReq({ method: 'GET', url: STATUS }), none);
+  assert.equal(none.status, 503);
+  assert.equal(JSON.parse(none.body).status, 'not_configured');
+});
+
+test('start-wsl maps prober results to 200/409/502/503', async () => {
+  for (const [start, code] of [['started', 200], ['windows_down', 409], ['failed', 502], ['not_configured', 503]]) {
+    const env = fakeEnv();
+    const prober = fakeProber({ start });
+    const res = fakeRes();
+    await handlerFor(env, { prober })(fakeReq({ url: START, headers: { 'content-type': undefined } }), res);
+    assert.equal(res.status, code, start);
+    assert.equal(JSON.parse(res.body).status, start);
+    assert.equal(prober.startCalls, 1);
+    assert.equal(env.sent.length, 0);
+  }
+  const env = fakeEnv();
+  const none = fakeRes();
+  await handlerFor(env)(fakeReq({ url: START }), none);
+  assert.equal(none.status, 503);
+  assert.equal(JSON.parse(none.body).status, 'not_configured');
+});
+
+test('wrong methods get 405', async () => {
+  const env = fakeEnv();
+  const prober = fakeProber();
+  const h = handlerFor(env, { prober });
+  for (const [method, url] of [['GET', '/api/spock/wake'], ['GET', START], ['POST', STATUS], ['PUT', STATUS], ['DELETE', START]]) {
+    // a bad token too: 405 answers first and never counts toward the lockout
+    for (let i = 0; i < 6; i++) {
+      const res = fakeRes();
+      await h(fakeReq({ method, url, headers: { authorization: 'Bearer wrong' }, body: method === 'GET' ? '' : '{}' }), res);
+      assert.equal(res.status, 405, `${method} ${url}`);
+    }
+  }
+  assert.equal(prober.statusCalls + prober.startCalls, 0);
+  assert.equal(env.sent.length, 0);
+  const ok = fakeRes();
+  await h(fakeReq({ method: 'GET', url: STATUS }), ok);
+  assert.equal(ok.status, 200);
+});
+
+test('bad token on status counts toward the shared lockout', async () => {
+  const env = fakeEnv();
+  const prober = fakeProber();
+  const h = handlerFor(env, { prober });
+  const bad = (method, url) => {
+    const res = fakeRes();
+    return h(fakeReq({ method, url, headers: { authorization: 'Bearer wrong' }, body: method === 'POST' ? '{}' : '' }), res).then(() => res);
+  };
+  // failures mixed across the three routes add up to one streak
+  for (const [m, u] of [['GET', STATUS], ['GET', STATUS], ['POST', START], ['POST', '/api/spock/wake']]) {
+    assert.equal((await bad(m, u)).status, 401);
+  }
+  assert.equal(prober.statusCalls + prober.startCalls, 0);
+  assert.equal((await bad('GET', STATUS)).status, 401);
+  // now locked: all three routes answer 429, even with the right token
+  for (const [method, url] of [['GET', STATUS], ['POST', START], ['POST', '/api/spock/wake']]) {
+    const res = fakeRes();
+    await h(fakeReq({ method, url, body: method === 'POST' ? '{}' : '' }), res);
+    assert.equal(res.status, 429, url);
+    assert.equal(JSON.parse(res.body).status, 'locked_out');
+  }
+  assert.equal(prober.statusCalls + prober.startCalls, 0);
+  assert.equal(env.sent.length, 0);
+});
+
+test('new routes enforce host, origin and https', async () => {
+  for (const [method, url] of [['GET', STATUS], ['POST', START]]) {
+    const env = fakeEnv();
+    const prober = fakeProber();
+    const h = handlerFor(env, { prober });
+    const cases = [
+      [{ host: 'evil.example' }, 'Forbidden'],
+      [{ origin: 'https://evil.example' }, 'Forbidden'],
+      [{ origin: 'http://foundation1:3000' }, 'https_required'],
+      [{ origin: undefined }, 'https_required'],
+      [{ origin: undefined, 'sec-fetch-site': 'cross-site' }, 'https_required'],
+    ];
+    if (method === 'POST') cases.push([{ origin: undefined, 'sec-fetch-site': 'same-origin' }, 'https_required']);
+    for (const [headers, error] of cases) {
+      const res = fakeRes();
+      await h(fakeReq({ method, url, headers }), res);
+      assert.equal(res.status, 403, `${method} ${url} ${JSON.stringify(headers)}`);
+      assert.equal(JSON.parse(res.body).error, error);
+    }
+    const noHosts = fakeRes();
+    await handlerFor(env, { prober, allowedHosts: [] })(fakeReq({ method, url }), noHosts);
+    assert.equal(noHosts.status, 403);
+    const off = fakeRes();
+    await handlerFor(env, { prober, token: '' })(fakeReq({ method, url }), off);
+    assert.equal(off.status, 503);
+    assert.equal(prober.statusCalls + prober.startCalls, 0);
   }
 });

@@ -198,7 +198,11 @@ function bearerOk(req, expected) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-function createWakeHandler({ waker, token, allowedHosts = [], now = Date.now, log = () => {}, maxFails = 5, lockMs = 60000 }) {
+// The only method each route accepts; any other path under /api/spock is a 404.
+const ROUTES = { '/api/spock/wake': 'POST', '/api/spock/status': 'GET', '/api/spock/start-wsl': 'POST' };
+const START_WSL_HTTP = { started: 200, windows_down: 409, failed: 502, not_configured: 503 };
+
+function createWakeHandler({ waker, prober, token, allowedHosts = [], now = Date.now, log = () => {}, maxFails = 5, lockMs = 60000 }) {
   const fails = new Map(); // ip -> {n, until, at}; bounded by MAX_FAIL_IPS
   const MAX_FAIL_IPS = 1000;
 
@@ -216,8 +220,11 @@ function createWakeHandler({ waker, token, allowedHosts = [], now = Date.now, lo
   }
 
   // Token and PIN only from pages served over HTTPS (or localhost): never cleartext on the LAN.
+  // Browsers omit Origin on a same-origin GET; for GET only, `Sec-Fetch-Site: same-origin`
+  // stands in for it (fetch metadata is sent only to secure origins, so it implies HTTPS).
   function secureOrigin(req) {
     const origin = req.headers['origin'] || '';
+    if (!origin) return req.method === 'GET' && req.headers['sec-fetch-site'] === 'same-origin';
     if (/^https:\/\//i.test(origin)) return true;
     return /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin);
   }
@@ -239,9 +246,11 @@ function createWakeHandler({ waker, token, allowedHosts = [], now = Date.now, lo
     const pathname = (req.url || '').split('?')[0];
     if (req.method === 'OPTIONS') { res.writeHead(204, { 'Cache-Control': 'no-store', Vary: 'Origin' }); return res.end(); }
     if (!token) return send(res, 503, { error: 'Wake disabled' });
-    if (pathname !== '/api/spock/wake') return send(res, 404, { error: 'Not found' });
+    const method = Object.prototype.hasOwnProperty.call(ROUTES, pathname) ? ROUTES[pathname] : null;
+    if (!method) return send(res, 404, { error: 'Not found' });
     if (!allowedHosts.length || !hostAllowed(req) || !sameOrigin(req)) return send(res, 403, { error: 'Forbidden' });
-    if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+    // before the token check, so a wrong method never counts toward the lockout
+    if (req.method !== method) return send(res, 405, { error: 'Method not allowed' }, { Allow: method });
     if (!secureOrigin(req)) return send(res, 403, { error: 'https_required' });
 
     const ip = (req.socket && req.socket.remoteAddress) || '?';
@@ -259,6 +268,9 @@ function createWakeHandler({ waker, token, allowedHosts = [], now = Date.now, lo
       return send(res, 401, { error: 'Unauthorized' });
     }
     fails.delete(ip);
+
+    if (pathname === '/api/spock/status') return handleStatus(res);
+    if (pathname === '/api/spock/start-wsl') return handleStartWsl(res);
 
     if (!/^application\/json/i.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected JSON' });
     let body;
@@ -283,6 +295,31 @@ function createWakeHandler({ waker, token, allowedHosts = [], now = Date.now, lo
       return send(res, 500, { error: 'Wake failed' });
     }
   }
+  // No body and no Content-Type needed; probe errors are already false/null signals in the prober.
+  async function handleStatus(res) {
+    if (!prober) return send(res, 503, { status: 'not_configured' });
+    try {
+      return send(res, 200, await prober.status());
+    } catch (err) {
+      log('spock-status: error', err && err.message ? String(err.message) : 'error');
+      return send(res, 500, { error: 'Status failed' });
+    }
+  }
+
+  // The request body is ignored: the SSH verb is fixed by the server.
+  async function handleStartWsl(res) {
+    if (!prober) return send(res, 503, { status: 'not_configured' });
+    try {
+      const r = await prober.startWsl();
+      const http = START_WSL_HTTP[r && r.status];
+      if (!http) return send(res, 500, { error: 'Start failed' });
+      return send(res, http, { status: r.status });
+    } catch (err) {
+      log('spock-start-wsl: error', err && err.message ? String(err.message) : 'error');
+      return send(res, 500, { error: 'Start failed' });
+    }
+  }
+
   handle._failsSize = () => fails.size;
   return handle;
 }

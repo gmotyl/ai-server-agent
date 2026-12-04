@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 const dgram = require('dgram');
 const spockWake = require('./spock-wake.cjs');
+const spockStatus = require('./spock-status.cjs');
 
 // --- Config ---
 
@@ -119,13 +120,27 @@ const spockWaker = spockWake.createWaker({
   fs,
   log: (m) => console.log(`[panel] ${m}`),
 });
+const spockSsh = spockStatus.createSsh({
+  config: {
+    SPOCK_WIN_PROBE: spockCfg('SPOCK_WIN_PROBE'),
+    SPOCK_SSH_HOST: spockCfg('SPOCK_SSH_HOST'), SPOCK_SSH_PORT: spockCfg('SPOCK_SSH_PORT'),
+    SPOCK_SSH_USER: spockCfg('SPOCK_SSH_USER'),
+    SPOCK_SSH_KEY: spockCfg('SPOCK_SSH_KEY') || path.join(AGENT_HOME, 'data', 'spock-ssh-key'),
+    SPOCK_SSH_KNOWN_HOSTS: spockCfg('SPOCK_SSH_KNOWN_HOSTS') || path.join(AGENT_HOME, 'data', 'spock-ssh-known-hosts'),
+  },
+});
+const spockProber = spockStatus.createProber({
+  config: { SPOCK_WIN_PROBE: spockCfg('SPOCK_WIN_PROBE'), SPOCK_URL: spockCfg('SPOCK_URL') },
+  ssh: spockSsh,
+});
 const spockWakeHandler = spockWake.createWakeHandler({
   waker: spockWaker,
+  prober: spockProber,
   token: SPOCK_WAKE_TOKEN,
   allowedHosts: spockCfg('SPOCK_ALLOWED_HOSTS').split(',').map((h) => h.trim()).filter(Boolean),
   log: (...a) => console.error('[panel]', ...a),
 });
-if (!SPOCK_WAKE_TOKEN) console.log('[panel] SPOCK_WAKE_TOKEN not set: /api/spock/wake disabled');
+if (!SPOCK_WAKE_TOKEN) console.log('[panel] SPOCK_WAKE_TOKEN not set: /api/spock/* disabled');
 
 // --- Auth ---
 
