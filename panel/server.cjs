@@ -141,6 +141,8 @@ const spockWakeHandler = spockWake.createWakeHandler({
   log: (...a) => console.error('[panel]', ...a),
 });
 if (!SPOCK_WAKE_TOKEN) console.log('[panel] SPOCK_WAKE_TOKEN not set: /api/spock/* disabled');
+if (!spockCfg('SPOCK_URL')) console.log('[panel] WSL panel status disabled: SPOCK_URL not set');
+if (!spockSsh.configured) console.log('[panel] lock state / start-wsl disabled: SPOCK_SSH_USER/KEY/KNOWN_HOSTS not set');
 
 // --- Auth ---
 

@@ -221,7 +221,8 @@ function createWakeHandler({ waker, prober, token, allowedHosts = [], now = Date
 
   // Token and PIN only from pages served over HTTPS (or localhost): never cleartext on the LAN.
   // Browsers omit Origin on a same-origin GET; for GET only, `Sec-Fetch-Site: same-origin`
-  // stands in for it (fetch metadata is sent only to secure origins, so it implies HTTPS).
+  // stands in for it (fetch metadata is sent only to secure origins, so it implies a
+  // potentially trustworthy origin: HTTPS or localhost).
   function secureOrigin(req) {
     const origin = req.headers['origin'] || '';
     if (!origin) return req.method === 'GET' && req.headers['sec-fetch-site'] === 'same-origin';

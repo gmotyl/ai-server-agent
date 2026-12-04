@@ -82,6 +82,12 @@ const exitErr = (code) => Object.assign(new Error(`exit ${code}`), { code });
 const timeoutErr = () => Object.assign(new Error('killed'), { killed: true, signal: 'SIGKILL', code: null });
 
 const tick = () => new Promise((r) => setImmediate(r));
+const ticks = async (n = 5) => { for (let i = 0; i < n; i++) await tick(); };
+
+// Resolves to the promise's value, or to the TIMED_OUT sentinel if it is still pending after a
+// few event-loop turns (fake timers never fire on their own, so pending means blocked).
+const TIMED_OUT = Symbol('timed out');
+const settledSoon = (p) => Promise.race([p, ticks(10).then(() => TIMED_OUT)]);
 
 function make(over = {}) {
   const clock = over.clock || fakeClock();
@@ -92,7 +98,7 @@ function make(over = {}) {
   return { clock, net, fetch, execFile, prober: createProber({ config, net, fetch, clock, execFile }) };
 }
 
-test('windows up on TCP connect, down on timeout', async () => {
+test('windows up on TCP connect, down on timeout', { timeout: 3000 }, async () => {
   const up = make();
   assert.equal(await up.prober.windowsUp(), true);
   assert.deepEqual(up.net.calls[0], { host: '10.0.0.5', port: 3389 });
@@ -113,7 +119,7 @@ test('windows up on TCP connect, down on timeout', async () => {
   assert.equal(hang.net.sockets[0].destroyed, true);
 });
 
-test('wsl up on 200 or 401, down on 5xx and errors', async () => {
+test('wsl up on 200 or 401, down on 5xx and errors', { timeout: 3000 }, async () => {
   const cases = [[200, true], [401, true], [500, false], [503, false], [404, false], [new Error('ECONNREFUSED'), false]];
   for (const [ans, want] of cases) {
     const e = make({ fetch: fakeFetch([ans]) });
@@ -150,7 +156,7 @@ test('probes are cached for 1 s', async () => {
   assert.equal(s2.at, 1_001_000);
 });
 
-test('overlapping status calls share one probe', async () => {
+test('overlapping status calls share one probe', { timeout: 3000 }, async () => {
   const e = make({ net: fakeNet('hang'), fetch: fakeFetch(['hang']) });
   const a = e.prober.status();
   const b = e.prober.status();
@@ -209,6 +215,9 @@ test('locked maps locked/unlocked output, else null', async () => {
   ];
   for (const [ans, want] of cases) {
     const e = make({ config: SSH_CFG, execFile: fakeExecFile([ans]) });
+    // The first poll starts lock-state in the background; a later poll reports its value.
+    await e.prober.status();
+    await ticks();
     const s = await e.prober.status();
     assert.equal(s.windows, true);
     assert.equal(s.locked, want, JSON.stringify(ans));
@@ -218,6 +227,8 @@ test('locked maps locked/unlocked output, else null', async () => {
 
 test('lock-state runs at most every 5 s', async () => {
   const e = make({ config: SSH_CFG });
+  await e.prober.status();
+  await ticks();
   for (let i = 0; i < 5; i++) {
     assert.equal((await e.prober.status()).locked, false);
     e.clock.advance(1000);
@@ -230,13 +241,58 @@ test('lock-state runs at most every 5 s', async () => {
   const h = make({ config: SSH_CFG, execFile: fakeExecFile(['hang']) });
   const a = h.prober.status();
   const b = h.prober.status();
-  for (let i = 0; i < 5; i++) await tick();
+  await ticks();
   assert.equal(h.execFile.calls.length, 1);
   h.execFile.pending[0](null, 'locked\n', '');
-  const [ra, rb] = await Promise.all([a, b]);
-  assert.equal(ra.locked, true);
-  assert.equal(rb.locked, true);
+  await Promise.all([a, b]);
+  await ticks();
+  assert.equal((await h.prober.status()).locked, true);
   assert.equal(h.execFile.calls.length, 1);
+});
+
+test('status does not wait for a slow lock-state', { timeout: 3000 }, async () => {
+  const e = make({ config: SSH_CFG, execFile: fakeExecFile(['hang', 'hang']) });
+  // No value yet: the first poll answers at once with locked null.
+  const s1 = await settledSoon(e.prober.status());
+  assert.notEqual(s1, TIMED_OUT, 'first status blocked on lock-state');
+  assert.equal(s1.windows, true);
+  assert.equal(s1.locked, null);
+  assert.equal(e.execFile.calls.length, 1);
+  e.execFile.pending[0](null, 'locked\n', '');
+  await ticks();
+  assert.equal((await e.prober.status()).locked, true);
+
+  // Expired value: the poll serves the last known value while a refresh runs.
+  e.clock.advance(5000);
+  const s2 = await settledSoon(e.prober.status());
+  assert.notEqual(s2, TIMED_OUT, 'status blocked on a lock-state refresh');
+  assert.equal(s2.locked, true);
+  assert.equal(e.execFile.calls.length, 2);
+  e.execFile.pending[1](null, 'unlocked\n', '');
+  await ticks();
+  assert.equal((await e.prober.status()).locked, false);
+  assert.equal(e.execFile.calls.length, 2);
+});
+
+test('lock value is dropped while Windows is down', async () => {
+  const e = make({ config: SSH_CFG, execFile: fakeExecFile([{ out: 'locked\n' }, 'hang']) });
+  await e.prober.status();
+  await ticks();
+  assert.equal((await e.prober.status()).locked, true);
+
+  e.net.mode = 'error';
+  e.clock.advance(1000);
+  const down = await e.prober.status();
+  assert.equal(down.windows, false);
+  assert.equal(down.locked, null);
+
+  // Windows is back within the 5 s lock cache: the old "locked" is not served again.
+  e.net.mode = 'connect';
+  e.clock.advance(1000);
+  const back = await e.prober.status();
+  assert.equal(back.windows, true);
+  assert.equal(back.locked, null);
+  assert.equal(e.execFile.calls.length, 2);
 });
 
 test('no ssh call while Windows is down', async () => {

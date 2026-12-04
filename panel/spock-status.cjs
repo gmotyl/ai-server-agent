@@ -1,7 +1,10 @@
 'use strict';
 // SPOCK status: is Windows reachable (TCP connect), is the WSL panel up (HTTP health) and is
 // the screen locked (SSH `lock-state`)? Each probe is cached and single-flight, so many polling
-// tabs cost one probe. Deps (net/fetch/execFile/ssh/clock) are injected for tests.
+// tabs cost one probe. The SSH lock probe is never awaited by status(): it refreshes in the
+// background and status() reports the last known value (stale-while-revalidate), so a slow SSH
+// call cannot hold up the Windows / WSL rows. Deps (net/fetch/execFile/ssh/clock) are injected
+// for tests.
 
 const DEFAULT_WIN_PROBE = '100.70.41.116:445';
 const PROBE_TIMEOUT_MS = 900;
@@ -132,12 +135,45 @@ function createProber(deps) {
     if (v === 'unlocked') return false;
     return null;
   }
-  const lockState = cached(probeLock, LOCK_CACHE_MS, now);
+
+  // Last known lock value (null = unknown), when it settled, the single in-flight run, and a
+  // generation bumped by dropLock() so a run started before Windows went down is discarded.
+  let lockValue = null;
+  let lockAt = -Infinity;
+  let lockInflight = null;
+  let lockGen = 0;
+
+  // Start a background lock-state run unless one is in flight or the value is fresh (at most
+  // one run per LOCK_CACHE_MS, counted from the last settle).
+  function refreshLock() {
+    if (lockInflight || now() - lockAt < LOCK_CACHE_MS) return;
+    const gen = lockGen;
+    lockInflight = probeLock()
+      .then((v) => {
+        if (gen !== lockGen) return;
+        lockValue = v;
+        lockAt = now();
+      })
+      .catch(() => {})
+      .finally(() => { lockInflight = null; });
+  }
+
+  function dropLock() {
+    lockValue = null;
+    lockAt = -Infinity;
+    lockGen += 1;
+  }
 
   async function status() {
     const [windows, wsl] = await Promise.all([windowsUp(), wslUp()]);
-    // Only ask SPOCK over SSH while Windows answers; otherwise the state is unknown.
-    const locked = windows && ssh.configured ? await lockState() : null;
+    let locked = null;
+    if (!windows) {
+      // Unknown while Windows is down; forget the old value so it is not served on return.
+      dropLock();
+    } else if (ssh.configured) {
+      refreshLock();
+      locked = lockValue;
+    }
     return { windows, wsl, locked, at: now() };
   }
 
