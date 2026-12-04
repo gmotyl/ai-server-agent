@@ -155,10 +155,11 @@ describe('WakeSpock', () => {
     expect(screen.getByText(/token rejected/i)).toBeTruthy()
 
     fill('Wake token', 'good')
-    // the new token is debounced before polling restarts
-    await tick(999)
+    // a typed token is only used once the field is left
+    await tick(3000)
     expect(calls(fetchMock, '/api/spock/status')).toHaveLength(1)
-    await tick(1)
+    fireEvent.blur(screen.getByLabelText('Wake token'))
+    await tick(0)
     expect(calls(fetchMock, '/api/spock/status')).toHaveLength(2)
     await tick(1000)
     expect(calls(fetchMock, '/api/spock/status')).toHaveLength(3)
@@ -170,15 +171,82 @@ describe('WakeSpock', () => {
     render(<WakeSpock />)
     await tick(0)
     const full = 'abcdefgh'
+    // a slow typer: pauses longer than a second between characters
     for (let i = 1; i <= full.length; i++) {
       fill('Wake token', full.slice(0, i))
-      await tick(300)
+      await tick(1500)
     }
     expect(calls(fetchMock, '/api/spock/status')).toHaveLength(0)
-    await tick(700)
+    fireEvent.blur(screen.getByLabelText('Wake token'))
+    await tick(0)
     const sent = calls(fetchMock, '/api/spock/status')
     expect(sent).toHaveLength(1)
     expect((sent[0][1].headers as Record<string, string>).Authorization).toBe('Bearer abcdefgh')
+  })
+
+  it('Enter in the token field starts polling', async () => {
+    const fetchMock = mockApi()
+    render(<WakeSpock />)
+    fill('Wake token', 'tok')
+    await tick(3000)
+    expect(calls(fetchMock, '/api/spock/status')).toHaveLength(0)
+    fireEvent.keyDown(screen.getByLabelText('Wake token'), { key: 'Enter' })
+    await tick(0)
+    expect(calls(fetchMock, '/api/spock/status')).toHaveLength(1)
+    await tick(1000)
+    const sent = calls(fetchMock, '/api/spock/status')
+    expect(sent).toHaveLength(2)
+    for (const [, init] of sent) expect((init.headers as Record<string, string>).Authorization).toBe('Bearer tok')
+  })
+
+  it('clearing the token stops polling at once', async () => {
+    const fetchMock = mockApi()
+    localStorage.setItem('spockWakeToken', 'tok')
+    const first = render(<WakeSpock />)
+    await tick(0)
+    expect(calls(fetchMock, '/api/spock/status')).toHaveLength(1)
+    // emptying the field, without leaving it
+    fill('Wake token', '')
+    await tick(3000)
+    expect(calls(fetchMock, '/api/spock/status')).toHaveLength(1)
+    first.unmount()
+
+    localStorage.setItem('spockWakeToken', 'tok')
+    render(<WakeSpock />)
+    await tick(0)
+    expect(calls(fetchMock, '/api/spock/status')).toHaveLength(2)
+    fireEvent.click(button(/forget/i))
+    await tick(3000)
+    expect(calls(fetchMock, '/api/spock/status')).toHaveLength(2)
+  })
+
+  it('clears the status timeout once the response arrives', async () => {
+    const fetchMock = mockApi()
+    localStorage.setItem('spockWakeToken', 'tok')
+    render(<WakeSpock />)
+    await tick(0)
+    const base = vi.getTimerCount()
+    await tick(20_000)
+    // answered requests leave no 5 s timeout behind, so pending timers do not pile up
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(base)
+    expect(calls(fetchMock, '/api/spock/status').length).toBeGreaterThanOrEqual(20)
+    expect(screen.queryByText('Status request timed out')).toBeNull()
+  })
+
+  it('clears the status lockout text when the countdown ends', async () => {
+    let locked = true
+    mockApi({ status: () => locked
+      ? jsonResponse(429, { status: 'locked_out', error: 'Too many failed attempts', retryAfterMs: 10000 })
+      // after the lockout the status request never answers, so only the countdown end can clear the text
+      : new Promise<Response>(() => {}) })
+    localStorage.setItem('spockWakeToken', 'tok')
+    render(<WakeSpock />)
+    await tick(0)
+    expect(screen.getByText(/locked out/i)).toBeTruthy()
+    locked = false
+    await tick(10_500)
+    expect(screen.queryByText(/requests are locked for/i)).toBeNull()
+    expect(screen.queryByText(/locked out/i)).toBeNull()
   })
 
   it('aborts a status request that hangs and keeps polling', async () => {

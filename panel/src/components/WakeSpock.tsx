@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 
 const POLL_MS = 1000
-const TOKEN_SETTLE_MS = 1000 // token must be unchanged this long before polling uses it
 const STATUS_TIMEOUT_MS = 5000
 const LOCKOUT_FALLBACK_MS = 60_000 // matches server auth lockout default
 const TOKEN_REJECTED = 'Wake token rejected'
@@ -85,15 +84,20 @@ export function WakeSpock() {
   const lockout = useSyncExternalStore(subscribe, snapshot)
   const [token, setTokenState] = useState(() => load(TOKEN_KEY))
   const [pin, setPinState] = useState(() => load(PIN_KEY))
-  const setToken = (v: string) => { setTokenState(v); save(TOKEN_KEY, v) }
+  // Token value polling uses: the stored token applies at once, a typed one only when the field is
+  // left or Enter is pressed, so typing (however slowly) never sends a failed status attempt per pause.
+  const [committedToken, setCommittedToken] = useState(token)
+  const setToken = (v: string) => {
+    setTokenState(v)
+    save(TOKEN_KEY, v)
+    if (!v) setCommittedToken('') // clearing the token stops polling at once
+  }
+  const commitToken = () => setCommittedToken(token)
   const setPin = (v: string) => { setPinState(v); save(PIN_KEY, v) }
   const forget = () => { setToken(''); setPin('') }
-  // Token value polling uses: the stored token applies at once, typed edits only after they settle,
-  // so typing a token does not send a status request (and an auth failure) per keystroke.
-  const [settledToken, setSettledToken] = useState(token)
   const [now, setNow] = useState(() => Date.now())
   const [visible, setVisible] = useState(isVisible)
-  // Settled token that got a 401 on a status poll: polling stays off until a different token settles.
+  // Committed token that got a 401 on a status poll: polling stays off until a different one is committed.
   const [rejectedToken, setRejectedToken] = useState<string | null>(null)
   const [windows, setWindows] = useState<Signal<boolean | null> | null>(null)
   const [wsl, setWsl] = useState<Signal<boolean | null> | null>(null)
@@ -108,15 +112,7 @@ export function WakeSpock() {
 
   const secure = typeof window !== 'undefined' && !!window.isSecureContext
   const locked = lockout > now
-  const polling = secure && visible && !!settledToken && !locked && rejectedToken !== settledToken
-
-  useEffect(() => {
-    if (token === settledToken) return
-    // Clearing the token stops polling at once; any other edit waits for typing to pause.
-    if (!token) { setSettledToken(''); return }
-    const id = setTimeout(() => setSettledToken(token), TOKEN_SETTLE_MS)
-    return () => clearTimeout(id)
-  }, [token, settledToken])
+  const polling = secure && visible && !!committedToken && !locked && rejectedToken !== committedToken
 
   useEffect(() => {
     const onVis = () => setVisible(isVisible())
@@ -167,7 +163,7 @@ export function WakeSpock() {
       try {
         const { res, data } = await Promise.race([
           (async () => {
-            const res = await fetch('/api/spock/status', { method: 'GET', headers: authHeaders(settledToken), signal: req.signal })
+            const res = await fetch('/api/spock/status', { method: 'GET', headers: authHeaders(committedToken), signal: req.signal })
             return { res, data: await readJson(res) }
           })(),
           timedOut,
@@ -180,7 +176,7 @@ export function WakeSpock() {
           return
         }
         const common = commonError(res, data)
-        if (res.status === 401) setRejectedToken(settledToken)
+        if (res.status === 401) setRejectedToken(committedToken)
         else if (res.status === 429) setNow(Date.now())
         setStatusError(common ?? (res.status === 503 ? 'Status is not configured on the server' : fallback(res, data)))
       } catch (err) {
@@ -195,7 +191,7 @@ export function WakeSpock() {
     void poll()
     const id = setInterval(() => { void poll() }, POLL_MS)
     return () => { clearInterval(id); ctrl.abort() }
-  }, [polling, settledToken, applyStatus])
+  }, [polling, committedToken, applyStatus])
 
   const wake = async () => {
     if (!secure || !token) return
@@ -278,6 +274,8 @@ export function WakeSpock() {
             value={token}
             disabled={!secure}
             onChange={e => setToken(e.target.value)}
+            onBlur={commitToken}
+            onKeyDown={e => { if (e.key === 'Enter') commitToken() }}
             placeholder="SPOCK_WAKE_TOKEN (saved on this device)"
           />
         </div>
