@@ -1,132 +1,61 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 
-const PIN_WARNING = 'PIN may not have worked, check the screen'
+const POLL_MS = 1000
 const LOCKOUT_FALLBACK_MS = 60_000 // matches server auth lockout default
-const LOCKOUT_MSG = 'Too many failed attempts, locked out. Wait for the countdown.'
-const ALREADY_AWAKE_MSG = 'SPOCK answers on the network, but the screen may still be off or locked. Send the sequence anyway?'
-const CANCELLED_MSG = 'Cancelled (the wake may still be running on the server)'
+const TOKEN_REJECTED = 'Wake token rejected'
 
-type Phase = 'idle' | 'waking' | 'awake' | 'already_awake' | 'timeout' | 'error'
-
-interface WakeReply {
+interface Reply {
   status?: string
   message?: string
   error?: string
-  elapsedMs?: number
   retryAfterMs?: number
 }
 
-interface WakeState {
-  phase: Phase
-  message: string
-  startedAt: number
-  finalMs: number | null
-  forced: boolean // current/last wake skipped the preflight probe
-  pinCooldownUntil: number // blocks PIN wakes only
-  lockoutUntil: number // auth lockout: blocks every wake
+interface SpockStatus {
+  windows: boolean | null
+  wsl: boolean | null
+  locked: boolean | null
 }
 
-const INITIAL: WakeState = { phase: 'idle', message: '', startedAt: 0, finalMs: null, forced: false, pinCooldownUntil: 0, lockoutUntil: 0 }
+// A signal value plus the time this tab first saw it (for "for Ns").
+interface Signal<T> { value: T; since: number }
 
-// Module-level so a wake survives the tab unmounting; never holds the token or PIN.
-let state: WakeState = INITIAL
-let inflight: AbortController | null = null
-let lockoutTimer: ReturnType<typeof setTimeout> | null = null
+// Module-level so the auth lockout survives the tab unmounting; never holds the token or PIN.
+let lockoutUntil = 0
 const listeners = new Set<() => void>()
-
-function update(patch: Partial<WakeState>) {
-  state = { ...state, ...patch }
-  listeners.forEach(l => l())
-}
 const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l) } }
-const snapshot = () => state
+const snapshot = () => lockoutUntil
 
 function startLockout(ms: number) {
-  update({ phase: 'error', message: LOCKOUT_MSG, lockoutUntil: Date.now() + ms })
-  if (lockoutTimer) clearTimeout(lockoutTimer)
-  // module-level so the message clears even if the tab is not mounted
-  lockoutTimer = setTimeout(() => {
-    lockoutTimer = null
-    if (state.message === LOCKOUT_MSG) update({ phase: 'idle', message: '', finalMs: null })
-  }, ms)
+  lockoutUntil = Date.now() + ms
+  listeners.forEach(l => l())
 }
 
 export function resetWakeStore() {
-  if (lockoutTimer) clearTimeout(lockoutTimer)
-  lockoutTimer = null
-  state = INITIAL
-  inflight = null
+  lockoutUntil = 0
   listeners.forEach(l => l())
 }
 
-async function startWake(token: string, pin: string, force = false) {
-  const ctrl = new AbortController()
-  inflight = ctrl
-  const t0 = Date.now()
-  update({ phase: 'waking', startedAt: t0, finalMs: null, message: '', forced: force })
-  try {
-    const res = await fetch('/api/spock/wake', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...(pin ? { pin } : {}), ...(force ? { force: true } : {}) }),
-      signal: ctrl.signal,
-    })
-    let parsed: WakeReply | null = null
-    let bodyAborted = false
-    try { parsed = (await res.json()) as WakeReply } catch (e) {
-      bodyAborted = e instanceof DOMException && e.name === 'AbortError'
-    }
-    const cancelled = ctrl.signal.aborted || bodyAborted
-    if (cancelled || (parsed === null && res.status === 429)) {
-      // unread body: never guess a lockout or cooldown from the bare status
-      update({ finalMs: Date.now() - t0, phase: 'error', message: cancelled ? CANCELLED_MSG : 'Request failed (429)' })
-      return
-    }
-    const data = parsed ?? {}
-    const end = Date.now()
-    const finalMs = data.elapsedMs ?? end - t0
+const authHeaders = (token: string) => ({ Authorization: `Bearer ${token}` })
 
-    if (res.status === 429 && data.status === 'cooldown') {
-      update({ finalMs, phase: 'error', message: data.message ?? PIN_WARNING, pinCooldownUntil: end + (data.retryAfterMs ?? 0) })
-    } else if (res.status === 429 && data.status === 'locked_out') {
-      update({ finalMs })
-      startLockout(data.retryAfterMs ?? LOCKOUT_FALLBACK_MS)
-    } else if (res.status === 401) {
-      update({ finalMs, phase: 'error', message: 'Wake token rejected' })
-    } else if (res.status === 403 && data.error === 'https_required') {
-      update({ finalMs, phase: 'error', message: 'Wake SPOCK needs the HTTPS (tailnet) URL' })
-    } else if (res.status === 409) {
-      update({ finalMs, phase: 'error', message: 'A wake is already running' })
-    } else if (res.status === 503) {
-      update({ finalMs, phase: 'error', message: 'Wake is not configured on the server' })
-    } else if (res.ok && data.status === 'already_awake') {
-      update({ finalMs, phase: 'already_awake', message: ALREADY_AWAKE_MSG })
-    } else if (res.ok && data.status === 'awake') {
-      update({ finalMs, phase: 'awake', message: force ? 'Sequence sent, SPOCK answers (check the screen)' : 'SPOCK is awake' })
-    } else if (res.ok && data.status === 'not_responding') {
-      update({ finalMs, phase: 'timeout', message: 'Sequence sent, but SPOCK does not answer' })
-    } else if (res.ok && data.status === 'timeout') {
-      update({
-        finalMs, phase: 'timeout',
-        message: data.message ?? (pin ? PIN_WARNING : 'SPOCK did not answer in time'),
-        // server sends retryAfterMs only when a PIN cooldown is configured
-        ...(pin && data.retryAfterMs ? { pinCooldownUntil: end + data.retryAfterMs } : {}),
-      })
-    } else {
-      update({ finalMs, phase: 'error', message: data.message ?? data.error ?? `Request failed (${res.status})` })
-    }
-  } catch (e) {
-    const aborted = e instanceof DOMException && e.name === 'AbortError'
-    update({
-      finalMs: Date.now() - t0, phase: 'error',
-      message: aborted ? CANCELLED_MSG : 'Request failed',
-    })
-  } finally {
-    if (inflight === ctrl) inflight = null
-  }
+async function readJson(res: Response): Promise<Reply> {
+  try { return ((await res.json()) ?? {}) as Reply } catch { return {} }
 }
 
-const fmt = (ms: number) => `${Math.max(0, Math.ceil(ms / 1000))}s`
+// Shared mapping for responses every route can give before reaching its handler.
+function commonError(res: Response, data: Reply): string | null {
+  if (res.status === 401) return TOKEN_REJECTED
+  if (res.status === 429 && data.status === 'locked_out') {
+    startLockout(data.retryAfterMs ?? LOCKOUT_FALLBACK_MS)
+    return 'Too many failed attempts, locked out. Wait for the countdown.'
+  }
+  if (res.status === 403 && data.error === 'https_required') return 'Wake SPOCK needs the HTTPS (tailnet) URL'
+  return null
+}
+
+const fallback = (res: Response, data: Reply) => data.message ?? data.error ?? `Request failed (${res.status})`
+const secs = (ms: number) => `${Math.max(0, Math.floor(ms / 1000))}s`
+const countdown = (ms: number) => `${Math.max(0, Math.ceil(ms / 1000))}s`
 
 // Token and PIN are remembered in this device's localStorage (HTTPS origin only) so the phone app is one tap.
 const TOKEN_KEY = 'spockWakeToken'
@@ -143,42 +72,154 @@ function save(key: string, value: string) {
   } catch { /* storage unavailable: keep in memory only */ }
 }
 
+const isVisible = () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
+
+function track<T>(prev: Signal<T> | null, value: T, at: number): Signal<T> {
+  return prev && prev.value === value ? prev : { value, since: at }
+}
+
 export function WakeSpock() {
-  const s = useSyncExternalStore(subscribe, snapshot)
+  const lockout = useSyncExternalStore(subscribe, snapshot)
   const [token, setTokenState] = useState(() => load(TOKEN_KEY))
   const [pin, setPinState] = useState(() => load(PIN_KEY))
   const setToken = (v: string) => { setTokenState(v); save(TOKEN_KEY, v) }
   const setPin = (v: string) => { setPinState(v); save(PIN_KEY, v) }
   const forget = () => { setToken(''); setPin('') }
   const [now, setNow] = useState(() => Date.now())
-  const secure = typeof window !== 'undefined' && !!window.isSecureContext
+  const [visible, setVisible] = useState(isVisible)
+  // Token that got a 401 on a status poll: polling stays off until the token input changes.
+  const [rejectedToken, setRejectedToken] = useState<string | null>(null)
+  const [windows, setWindows] = useState<Signal<boolean | null> | null>(null)
+  const [wsl, setWsl] = useState<Signal<boolean | null> | null>(null)
+  const [screenLock, setScreenLock] = useState<Signal<boolean | null> | null>(null)
+  const [statusError, setStatusError] = useState('')
+  const [wakeMsg, setWakeMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const [startMsg, setStartMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const [waking, setWaking] = useState(false)
+  const [starting, setStarting] = useState(false)
+  const mounted = useRef(true)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
 
-  const waking = s.phase === 'waking'
-  const pinCooling = s.pinCooldownUntil > now
-  const locked = s.lockoutUntil > now
-  const pinBlocked = !!pin && pinCooling
+  const secure = typeof window !== 'undefined' && !!window.isSecureContext
+  const locked = lockout > now
+  const polling = secure && visible && !!token && !locked && rejectedToken !== token
 
   useEffect(() => {
-    if (!waking && !pinCooling && !locked) return
-    setNow(Date.now())
-    const id = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(id)
-  }, [waking, pinCooling, locked])
+    const onVis = () => setVisible(isVisible())
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [])
 
-  const wake = (force = false) => {
-    if (!secure) return
+  // Tick the countdown while locked out; the effect re-runs (and polling resumes) when it ends.
+  useEffect(() => {
+    if (!locked) return
     setNow(Date.now())
-    void startWake(token, pin, force)
+    const id = setInterval(() => setNow(Date.now()), 250)
+    return () => clearInterval(id)
+  }, [locked])
+
+  const applyStatus = useCallback((s: SpockStatus) => {
+    const at = Date.now()
+    setNow(at)
+    setWindows(p => track(p, s.windows ?? null, at))
+    setWsl(p => track(p, s.wsl ?? null, at))
+    setScreenLock(p => track(p, s.locked ?? null, at))
+  }, [])
+
+  useEffect(() => {
+    if (!polling) return
+    const ctrl = new AbortController()
+    let inFlight = false
+    const poll = async () => {
+      if (inFlight) return // one request at a time, never stack
+      inFlight = true
+      try {
+        const res = await fetch('/api/spock/status', { method: 'GET', headers: authHeaders(token), signal: ctrl.signal })
+        const data = await readJson(res)
+        if (ctrl.signal.aborted) return
+        if (res.ok) {
+          setStatusError('')
+          applyStatus(data as unknown as SpockStatus)
+          return
+        }
+        const common = commonError(res, data)
+        if (res.status === 401) setRejectedToken(token)
+        else if (res.status === 429) setNow(Date.now())
+        setStatusError(common ?? (res.status === 503 ? 'Status is not configured on the server' : fallback(res, data)))
+      } catch {
+        if (!ctrl.signal.aborted) setStatusError('Status request failed')
+      } finally {
+        inFlight = false
+      }
+    }
+    void poll()
+    const id = setInterval(() => { void poll() }, POLL_MS)
+    return () => { clearInterval(id); ctrl.abort() }
+  }, [polling, token, applyStatus])
+
+  const wake = async () => {
+    if (!secure || !token) return
+    setWaking(true)
+    setWakeMsg(null)
+    try {
+      const res = await fetch('/api/spock/wake', {
+        method: 'POST',
+        headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
+        body: JSON.stringify(pin ? { pin } : {}),
+      })
+      const data = await readJson(res)
+      if (!mounted.current) return
+      setNow(Date.now())
+      if (res.ok && data.status === 'sent') setWakeMsg({ ok: true, text: 'Sent' })
+      else if (res.status === 503) setWakeMsg({ ok: false, text: 'Wake is not configured on the server' })
+      else if (res.status === 409) setWakeMsg({ ok: false, text: 'A wake is already running' })
+      else if (res.status === 500 && data.error === 'steps_missing_pin') setWakeMsg({ ok: false, text: 'Configured steps contain no $PIN text step' })
+      else setWakeMsg({ ok: false, text: commonError(res, data) ?? fallback(res, data) })
+    } catch {
+      if (mounted.current) setWakeMsg({ ok: false, text: 'Request failed' })
+    } finally {
+      if (mounted.current) setWaking(false)
+    }
   }
 
-  const elapsed = waking ? now - s.startedAt : s.finalMs
-  const statusText =
-    s.phase === 'idle' ? 'Idle'
-    : waking ? (s.forced ? `Sending sequence… ${fmt(elapsed ?? 0)} (one check when it finishes)` : `Waking… ${fmt(elapsed ?? 0)} (probing every 3s, up to ~2 min)`)
-    : `${s.phase === 'awake' ? 'Awake' : s.phase === 'already_awake' ? 'Already awake?' : s.phase === 'timeout' ? 'Timeout' : 'Error'}${elapsed != null ? ` after ${fmt(elapsed)}` : ''}`
+  const startWsl = async () => {
+    if (!secure || !token) return
+    setStarting(true)
+    setStartMsg(null)
+    try {
+      const res = await fetch('/api/spock/start-wsl', { method: 'POST', headers: authHeaders(token) })
+      const data = await readJson(res)
+      if (!mounted.current) return
+      setNow(Date.now())
+      if (res.ok && data.status === 'started') setStartMsg({ ok: true, text: 'Started' })
+      else if (res.status === 409 || data.status === 'windows_down') setStartMsg({ ok: false, text: 'Windows is down' })
+      else if (res.status === 502 || data.status === 'failed') setStartMsg({ ok: false, text: 'Start failed' })
+      else if (res.status === 503) setStartMsg({ ok: false, text: 'Start WSL is not configured on the server' })
+      else setStartMsg({ ok: false, text: commonError(res, data) ?? fallback(res, data) })
+    } catch {
+      if (mounted.current) setStartMsg({ ok: false, text: 'Request failed' })
+    } finally {
+      if (mounted.current) setStarting(false)
+    }
+  }
 
-  const disabled = !secure || waking || locked || pinBlocked || !token
-  const retryIn = locked ? s.lockoutUntil - now : pinBlocked ? s.pinCooldownUntil - now : 0
+  const wakeDisabled = !secure || !token || locked || waking
+  // Windows unknown (no status yet) counts as not up.
+  const startDisabled = !secure || !token || locked || starting || windows?.value !== true
+
+  const upDown = (s: Signal<boolean | null> | null) =>
+    !s || s.value === null ? 'unknown' : `${s.value ? 'up' : 'down'} for ${secs(now - s.since)}`
+  const screenText = !screenLock || screenLock.value === null
+    ? 'unknown'
+    : `${screenLock.value ? 'locked' : 'unlocked'} for ${secs(now - screenLock.since)}`
+
+  const rows: [string, string, string][] = [
+    ['windows', 'Windows', upDown(windows)],
+    ['screen', 'Screen', screenText],
+    ['wsl', 'WSL panel', upDown(wsl)],
+  ]
+
+  const msgClass = (ok: boolean) => ok ? 'text-[0.8rem] text-emerald' : 'text-[0.8rem] text-amber-400'
 
   return (
     <section>
@@ -196,7 +237,7 @@ export function WakeSpock() {
             type="password"
             autoComplete="off"
             value={token}
-            disabled={waking || !secure}
+            disabled={!secure}
             onChange={e => setToken(e.target.value)}
             placeholder="SPOCK_WAKE_TOKEN (saved on this device)"
           />
@@ -211,7 +252,7 @@ export function WakeSpock() {
             inputMode="numeric"
             autoComplete="off"
             value={pin}
-            disabled={waking || !secure}
+            disabled={!secure}
             onChange={e => setPin(e.target.value)}
             placeholder="Windows PIN (saved on this device)"
           />
@@ -222,35 +263,29 @@ export function WakeSpock() {
           </div>
         )}
 
-        <div className="flex items-center gap-2">
-          <button onClick={() => wake()} disabled={disabled} className="btn-primary">
-            {retryIn > 0 ? `Wake SPOCK (retry in ${fmt(retryIn)})` : 'Wake SPOCK'}
-          </button>
-          {s.phase === 'already_awake' && (
-            <button onClick={() => wake(true)} disabled={disabled} className="btn-ghost">Send anyway</button>
-          )}
-          {waking && (
-            <button onClick={() => inflight?.abort()} className="btn-ghost">Cancel</button>
-          )}
-          {!waking && (token || pin) && (
+        <dl className="font-mono text-[0.8rem] grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+          {rows.map(([id, label, text]) => (
+            <div key={id} data-testid={`row-${id}`} className="contents">
+              <dt className="text-txt-3">{label}</dt>
+              <dd className="text-txt-2">{text}</dd>
+            </div>
+          ))}
+        </dl>
+        {statusError && <div className="text-[0.75rem] text-amber-400">{statusError}</div>}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button onClick={() => { void wake() }} disabled={wakeDisabled} className="btn-primary">Wake SPOCK</button>
+          <button onClick={() => { void startWsl() }} disabled={startDisabled} className="btn-ghost">Start WSL + panel</button>
+          {(token || pin) && (
             <button onClick={forget} className="btn-ghost">Forget token &amp; PIN</button>
           )}
         </div>
 
-        <div role="status" className="font-mono text-[0.8rem] text-txt-2">{statusText}</div>
-        {s.message && (
-          <div className={s.phase === 'awake' ? 'text-[0.8rem] text-emerald' : 'text-[0.8rem] text-amber-400'}>
-            {s.message}
-          </div>
-        )}
+        {wakeMsg && <div className={msgClass(wakeMsg.ok)}>{wakeMsg.text}</div>}
+        {startMsg && <div className={msgClass(startMsg.ok)}>{startMsg.text}</div>}
         {locked && (
           <div className="text-[0.75rem] text-txt-3">
-            All wakes are locked for {fmt(s.lockoutUntil - now)} after failed token attempts.
-          </div>
-        )}
-        {!locked && pinCooling && (
-          <div className="text-[0.75rem] text-txt-3">
-            PIN wakes are locked for {fmt(s.pinCooldownUntil - now)}. Wake without PIN still works.
+            All requests are locked for {countdown(lockout - now)} after failed token attempts.
           </div>
         )}
       </div>
