@@ -68,13 +68,24 @@ MAX_MESSAGE_LENGTH=4096
 # ESP32 waker address and UDP port
 # ESP_IP=""
 # ESP_PORT=9
-# SPOCK panel base URL probed at /api/health (200 or 401 = awake)
+# SPOCK's WSL panel base URL; feeds only the "WSL panel" status row (GET /api/health,
+# 200 or 401 = up). Not needed for the wake.
 # SPOCK_URL=""
-# Optional JSON step list overriding the default PIN flow; must contain {"text":"$PIN"}
-# SPOCK_STEPS_JSON='[{"key":44},{"pause":8000},{"key":41},{"pause":300},{"key":41},{"pause":300},{"key":41},{"pause":700},{"text":"$PIN"},{"key":40}]'
+# Optional JSON step list overriding the default PIN flow; must contain {"text":"$PIN"}.
+# Default (Space, pause 1500, $PIN, Enter):
+# SPOCK_STEPS_JSON='[{"key":44},{"pause":1500},{"text":"$PIN"},{"key":40}]'
 # SPOCK_STEPS_JSON=""
-# Total probe window after sending (ms) and PIN retry cooldown after a timeout (ms, 0 = off)
-# SPOCK_WAKE_TIMEOUT_MS=120000
-# SPOCK_PIN_COOLDOWN_MS=0
 # Last frame counter (nonce); default $AGENT_HOME/data/spock-wake-counter
 # SPOCK_COUNTER_FILE=""
+# Windows probe for the "Windows" status row: host:port, TCP connect = up
+# SPOCK_WIN_PROBE="100.70.41.116:445"
+# SSH to SPOCK's Windows OpenSSH (forced command docs/spock-ctl.ps1) for the "Screen" row and
+# "Start WSL + panel". Empty SPOCK_SSH_USER = SSH off. Host defaults to the SPOCK_WIN_PROBE host.
+# SPOCK_SSH_HOST=""
+# SPOCK_SSH_PORT=2222
+# Windows account that signs in on SPOCK and owns the StartWSL task (WSL is per user).
+# SPOCK_SSH_USER=""
+# Private key and pinned host key paths (never commit them). Absolute paths (no $VAR
+# expansion); empty = $AGENT_HOME/data/spock-ssh-key and $AGENT_HOME/data/spock-ssh-known-hosts
+# SPOCK_SSH_KEY=""
+# SPOCK_SSH_KNOWN_HOSTS=""

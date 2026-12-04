@@ -10,7 +10,7 @@ RUN npm run build
 FROM node:22-slim
 
 RUN apt-get update && apt-get install -y \
-    bash curl git jq python3 chromium \
+    bash curl git jq python3 chromium openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 RUN npm install -g pnpm

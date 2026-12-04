@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "node --test __tests__",
+    "test": "node --test --test-timeout=10000 \"__tests__/**/*.test.cjs\"",
     "test:ui": "vitest run"
   },
   "dependencies": {
