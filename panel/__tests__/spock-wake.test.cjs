@@ -501,9 +501,9 @@ test('status route returns the prober result', async () => {
   assert.equal(res.headers['cache-control'], 'no-store');
   assert.equal(prober.statusCalls, 1);
   assert.equal(env.sent.length, 0);
-  // same-origin GET without Origin is accepted on Sec-Fetch-Site evidence
+  // same-origin GET without Origin is accepted on Sec-Fetch-Site + https Referer evidence
   const so = fakeRes();
-  await handlerFor(env, { prober })(fakeReq({ method: 'GET', url: `${STATUS}?t=1`, headers: { origin: undefined, 'sec-fetch-site': 'same-origin', 'content-type': undefined } }), so);
+  await handlerFor(env, { prober })(fakeReq({ method: 'GET', url: `${STATUS}?t=1`, headers: { origin: undefined, 'sec-fetch-site': 'same-origin', referer: 'https://foundation1:3000/', 'content-type': undefined } }), so);
   assert.equal(so.status, 200);
   // no prober wired: 503 not_configured, no crash
   const none = fakeRes();
@@ -572,6 +572,35 @@ test('bad token on status counts toward the shared lockout', async () => {
   }
   assert.equal(prober.statusCalls + prober.startCalls, 0);
   assert.equal(env.sent.length, 0);
+});
+
+test('status GET without Origin needs an https same-origin Referer', async () => {
+  const env = fakeEnv();
+  const prober = fakeProber();
+  const h = handlerFor(env, { prober });
+  const base = { origin: undefined, 'sec-fetch-site': 'same-origin', 'content-type': undefined };
+  const cases = [
+    [{ referer: 'https://foundation1:3000/panel?tab=wake' }, 200],
+    [{ referer: 'http://foundation1:3000/panel' }, 403, 'https_required'],
+    [{}, 403, 'https_required'],
+    [{ referer: 'https://evil.example/' }, 403, 'https_required'],
+    [{ referer: 'https://foundation1:3000.evil.example/' }, 403, 'https_required'],
+    [{ referer: 'not a url' }, 403, 'https_required'],
+    // Referer alone, without fetch metadata, is not enough
+    [{ 'sec-fetch-site': undefined, referer: 'https://foundation1:3000/' }, 403, 'https_required'],
+  ];
+  for (const [headers, status, error] of cases) {
+    const res = fakeRes();
+    await h(fakeReq({ method: 'GET', url: STATUS, headers: { ...base, ...headers } }), res);
+    assert.equal(res.status, status, JSON.stringify(headers));
+    if (error) assert.equal(JSON.parse(res.body).error, error);
+  }
+  // localhost over plain http stays acceptable, consistent with the Origin guard
+  const local = fakeRes();
+  await handlerFor(env, { prober, allowedHosts: ['localhost:3000'] })(
+    fakeReq({ method: 'GET', url: STATUS, headers: { ...base, host: 'localhost:3000', referer: 'http://localhost:3000/' } }), local);
+  assert.equal(local.status, 200);
+  assert.equal(prober.statusCalls, 2);
 });
 
 test('new routes enforce host, origin and https', async () => {

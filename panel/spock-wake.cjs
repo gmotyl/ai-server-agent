@@ -220,16 +220,29 @@ function createWakeHandler({ waker, prober, token, allowedHosts = [], now = Date
   }
 
   // Token and PIN only from pages served over HTTPS (or localhost): never cleartext on the LAN.
-  // Browsers omit Origin on a same-origin GET; for GET only, `Sec-Fetch-Site: same-origin`
-  // stands in for it (fetch metadata is sent only to secure origins, so it implies a
-  // potentially trustworthy origin: HTTPS or localhost).
-  function secureOrigin(req) {
-    const origin = req.headers['origin'] || '';
-    if (!origin) return req.method === 'GET' && req.headers['sec-fetch-site'] === 'same-origin';
+  // An Origin must be https:// (or http on localhost) and name the request's own Host.
+  function originOk(origin, host) {
+    if (origin !== `http://${host}` && origin !== `https://${host}`) return false;
     if (/^https:\/\//i.test(origin)) return true;
     return /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin);
   }
 
+  // Browsers omit Origin on a same-origin GET. For GET only, accept instead
+  // `Sec-Fetch-Site: same-origin` plus a Referer whose origin passes the same Origin check:
+  // fetch metadata alone does not prove the page was served over HTTPS.
+  function refererOrigin(req) {
+    try { return new URL(req.headers['referer'] || '').origin; } catch { return ''; }
+  }
+
+  function secureOrigin(req) {
+    const host = req.headers['host'] || '';
+    const origin = req.headers['origin'] || '';
+    if (origin) return originOk(origin, host);
+    if (req.method !== 'GET' || req.headers['sec-fetch-site'] !== 'same-origin') return false;
+    return originOk(refererOrigin(req), host);
+  }
+
+  // A present Origin naming another host is Forbidden (checked before the method and https checks).
   function sameOrigin(req) {
     const origin = req.headers['origin'];
     if (!origin) return true;
