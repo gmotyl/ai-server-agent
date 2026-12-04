@@ -45,7 +45,7 @@ function fakeEnv(over = {}) {
   const env = {
     sent, logs, probes,
     clock: { now: () => t, advance: (ms) => { t += ms; } },
-    config: { FRAME_KEY: KEY_HEX, ESP_IP: '192.168.1.50', SPOCK_URL: 'http://spock.ts.net:3000', SPOCK_COUNTER_FILE: '/data/ctr', ...over.config },
+    config: { FRAME_KEY: KEY_HEX, ESP_IP: '192.168.1.50', SPOCK_COUNTER_FILE: '/data/ctr', ...over.config },
     dgram: {
       createSocket: () => ({
         send: (buf, port, ip, cb) => { sent.push({ buf: Buffer.from(buf), port, ip }); cb(over.sendError || null); },
@@ -107,12 +107,16 @@ test('seals frame decodable by the shared vector', () => {
   assert.equal(open(frame, vec.keyHex).toString('hex'), vec.plaintextHex);
 });
 
-test('default PIN steps encode to exact bytes ending with Enter', () => {
-  const pt = wake.encodeSteps(wake.DEFAULT_PIN_STEPS, PIN);
+test('PIN wake seals Space, 1.5 s pause, PIN, Enter', async () => {
   const pinHex = Buffer.from(PIN).toString('hex');
-  // Space, pause 8000, Escape x3 (300/300/700 ms apart), PIN, Enter
-  assert.equal(pt.toString('hex'), `012c021f40012902012c012902012c01290202bc0306${pinHex}0128`);
-  assert.equal(pt.subarray(-2).toString('hex'), '0128');
+  // Space, pause 1500 (0x05dc), PIN text, Enter
+  const expected = `012c0205dc0306${pinHex}0128`;
+  assert.equal(wake.encodeSteps(wake.DEFAULT_PIN_STEPS, PIN).toString('hex'), expected);
+  const env = fakeEnv();
+  const r = await env.waker.wake({ pin: PIN });
+  assert.deepEqual(r, { status: 'sent' });
+  assert.equal(env.sent.length, 1);
+  assert.equal(open(env.sent[0].buf, KEY_HEX).toString('hex'), expected);
 });
 
 test('rejects steps without exactly one of key/gui/pause/text', () => {
@@ -124,52 +128,32 @@ test('rejects steps without exactly one of key/gui/pause/text', () => {
   assert.equal(env.waker.ready, false);
 });
 
-test('skips frame when panel already answers', async () => {
+test('wake without PIN seals Space only', async () => {
   const env = fakeEnv();
-  env.probes.answers.push(true);
   const r = await env.waker.wake({});
-  assert.equal(r.status, 'already_awake');
-  assert.equal(env.sent.length, 0);
-  assert.equal(env.probes.url, 'http://spock.ts.net:3000/api/health');
-});
-
-test('counts 401 as awake (panel answers 401 to non-localhost)', async () => {
-  const env = fakeEnv();
-  env.probes.answers.push(401);
-  const r = await env.waker.wake({});
-  assert.equal(r.status, 'already_awake');
-  assert.equal(env.sent.length, 0);
-});
-
-test('only 200 or 401 count as awake (5xx gateway, 404, 302 do not)', async () => {
-  const env = fakeEnv();
-  env.probes.answers.push(502, 503, 404, 302, 200);
-  const r = await env.waker.wake({});
-  assert.equal(r.status, 'awake');
-  assert.equal(env.sent.length, 1);
-  assert.equal(r.probes, 4);
-});
-
-test('sends Space-only steps without a PIN', async () => {
-  const env = fakeEnv();
-  env.probes.answers.push(false, false, true);
-  const r = await env.waker.wake({});
-  assert.equal(r.status, 'awake');
+  assert.deepEqual(r, { status: 'sent' });
   assert.equal(env.sent.length, 1);
   assert.equal(env.sent[0].ip, '192.168.1.50');
   assert.equal(env.sent[0].port, 9);
   assert.equal(open(env.sent[0].buf, KEY_HEX).toString('hex'), '012c');
-  assert.ok(r.elapsedMs >= 6000);
+});
+
+test('wake returns sent without probing', async () => {
+  const env = fakeEnv({ defaultAnswer: true });
+  for (const args of [{}, { pin: PIN }]) {
+    assert.equal((await env.waker.wake(args)).status, 'sent');
+  }
+  assert.equal(env.sent.length, 2, 'frame sent even though SPOCK would answer');
+  assert.equal(env.probes.calls, 0, 'no health probe');
+  assert.deepEqual(env.sleeps, [], 'no wait');
 });
 
 test('never logs or returns the PIN', async () => {
   const env = fakeEnv();
-  env.probes.answers.push(false, true);
   const r = await env.waker.wake({ pin: PIN });
   const pt = open(env.sent[0].buf, KEY_HEX);
   assert.ok(pt.includes(Buffer.from(PIN)), 'PIN is sealed into the frame');
-  // default steps: Space, pause 8000, Escape, then the PIN
-  assert.equal(pt.subarray(0, 7).toString('hex'), '012c021f400129');
+  assert.ok(env.logs.length > 0, 'the send is logged');
   assert.ok(!JSON.stringify(r).includes(PIN));
   assert.ok(!env.logs.join('\n').includes(PIN));
   // handler path: response and logs stay PIN-free, even when logging an error containing it
@@ -182,73 +166,27 @@ test('never logs or returns the PIN', async () => {
   assert.ok(!env2.logs.join('\n').includes(PIN));
 });
 
-test('cooldown after failed PIN wake', async () => {
-  const env = fakeEnv({ config: { SPOCK_WAKE_TIMEOUT_MS: '9000', SPOCK_PIN_COOLDOWN_MS: '300000' } });
-  const r = await env.waker.wake({ pin: PIN });
-  assert.equal(r.status, 'timeout');
-  assert.match(r.message, /PIN may not have worked, check the screen/);
-  assert.equal(env.sent.length, 1);
-  const r2 = await env.waker.wake({ pin: PIN });
-  assert.equal(r2.status, 'cooldown');
-  assert.equal(env.sent.length, 1);
-  const r3 = await env.waker.wake({});
-  assert.notEqual(r3.status, 'cooldown');
-  env.clock.advance(300_001);
-  const r4 = await env.waker.wake({ pin: PIN });
-  assert.notEqual(r4.status, 'cooldown');
-});
-
-test('no PIN cooldown by default: a timed-out PIN wake can be retried at once', async () => {
-  const env = fakeEnv({ config: { SPOCK_WAKE_TIMEOUT_MS: '9000' } });
-  const r = await env.waker.wake({ pin: PIN });
-  assert.equal(r.status, 'timeout');
-  assert.equal(r.retryAfterMs, undefined);
-  const r2 = await env.waker.wake({ pin: PIN });
-  assert.equal(r2.status, 'timeout');
-  assert.equal(env.sent.length, 2);
-  // 0 is an explicit off, not a fall back to a default
-  const z = fakeEnv({ config: { SPOCK_WAKE_TIMEOUT_MS: '9000', SPOCK_PIN_COOLDOWN_MS: '0' } });
-  await z.waker.wake({ pin: PIN });
-  assert.notEqual((await z.waker.wake({ pin: PIN })).status, 'cooldown');
-});
-
-test('force skips the preflight probe, waits for the steps, then probes once', async () => {
-  const env = fakeEnv();
-  env.probes.answers.push(true);
-  const r = await env.waker.wake({ pin: PIN, force: true });
-  assert.equal(env.sent.length, 1, 'frame sent although SPOCK answers');
-  assert.equal(env.probes.calls, 1, 'exactly one probe, after the wait');
-  assert.equal(r.status, 'awake');
-  assert.equal(r.forced, true);
-  const expected = wake.stepsDurationMs(wake.DEFAULT_PIN_STEPS, PIN) + 2000;
-  assert.deepEqual(env.sleeps, [expected]);
-  // 8000 + 300 + 300 + 700 pauses, 5 taps, 6 PIN chars, + 2000 slack
-  assert.equal(expected, 9300 + 11 * 80 + 2000);
-  assert.ok(!env.logs.join('\n').includes(PIN));
-});
-
-test('forced wake reports not_responding when the single probe fails', async () => {
-  const env = fakeEnv();
-  env.probes.answers.push(false);
-  const r = await env.waker.wake({ force: true });
-  assert.equal(r.status, 'not_responding');
-  assert.equal(env.sent.length, 1);
-  assert.equal(open(env.sent[0].buf, KEY_HEX).toString('hex'), '012c');
-  assert.deepEqual(env.sleeps, [80 + 2000]);
-});
-
-test('handler passes force and rejects a non-boolean force', async () => {
-  const env = fakeEnv();
-  env.probes.answers.push(true);
-  const h = handlerFor(env);
+test('send failure returns not_sent (502)', async () => {
+  const env = fakeEnv({ sendError: new Error('EHOSTUNREACH') });
+  const r = await env.waker.wake({});
+  assert.equal(r.status, 'not_sent');
+  assert.equal(typeof r.message, 'string');
   const res = fakeRes();
-  await h(fakeReq({ body: JSON.stringify({ force: true }) }), res);
-  assert.equal(res.status, 200);
-  assert.equal(JSON.parse(res.body).status, 'awake');
-  assert.equal(env.sent.length, 1);
-  const bad = fakeRes();
-  await h(fakeReq({ body: JSON.stringify({ force: 'yes' }) }), bad);
-  assert.equal(bad.status, 400);
+  await handlerFor(env)(fakeReq({ body: '{}' }), res);
+  assert.equal(res.status, 502);
+  assert.equal(JSON.parse(res.body).status, 'not_sent');
+});
+
+test('force in the body is ignored', async () => {
+  for (const force of [true, 'yes', 1]) {
+    const env = fakeEnv();
+    const res = fakeRes();
+    await handlerFor(env)(fakeReq({ body: JSON.stringify({ force }) }), res);
+    assert.equal(res.status, 200, JSON.stringify(force));
+    assert.deepEqual(JSON.parse(res.body), { status: 'sent' });
+    assert.equal(env.sent.length, 1);
+    assert.equal(env.probes.calls, 0);
+  }
 });
 
 test('refuses unauthenticated request', async () => {
@@ -281,23 +219,22 @@ test('refuses unauthenticated request', async () => {
   assert.equal(env.sent.length, 0);
 });
 
-test('refuses concurrent wake', async () => {
+test('concurrent wakes both send with increasing counters', async () => {
   const env = fakeEnv();
-  let release;
-  env.waker = wake.createWaker({ ...env, sleep: () => new Promise((r) => { release = r; }) });
-  const first = env.waker.wake({});
-  await new Promise((r) => setImmediate(r));
-  const second = await env.waker.wake({});
-  assert.equal(second.status, 'busy');
-  assert.equal(env.sent.length, 1);
-  env.probes.answers.push(true);
-  release();
-  assert.equal((await first).status, 'awake');
+  // the send callback fires on a later tick, so both wakes are in flight together
+  const sync = env.dgram.createSocket;
+  env.dgram = { createSocket: () => { const s = sync(); const o = s.send; s.send = (...a) => setImmediate(() => o(...a)); return s; } };
+  env.waker = wake.createWaker(env);
+  const [a, b] = await Promise.all([env.waker.wake({}), env.waker.wake({ pin: PIN })]);
+  assert.equal(a.status, 'sent');
+  assert.equal(b.status, 'sent');
+  assert.equal(env.sent.length, 2);
+  const ctrs = env.sent.map((x) => x.buf.readBigUInt64BE(1)).sort((x, y) => (x < y ? -1 : 1));
+  assert.ok(ctrs[0] < ctrs[1]);
 });
 
 test('no wildcard CORS on the route', async () => {
   const env = fakeEnv();
-  env.probes.answers.push(true);
   const h = handlerFor(env);
   const pre = fakeRes();
   await h(fakeReq({ method: 'OPTIONS', headers: { origin: 'http://evil.example' } }), pre);
@@ -326,8 +263,7 @@ test('refuses PIN wake when steps have no $PIN text step', async () => {
   assert.ok(!res.body.includes(PIN));
   assert.equal(env.sent.length, 0);
   // no PIN: Space still works
-  env.probes.answers.push(false, true);
-  assert.equal((await env.waker.wake({})).status, 'awake');
+  assert.equal((await env.waker.wake({})).status, 'sent');
 });
 
 test('failed-auth map is bounded', async () => {
@@ -344,10 +280,9 @@ test('failed-auth map is bounded', async () => {
 
 test('counter strictly increases within the same millisecond', async () => {
   const env = fakeEnv();
-  const w = wake.createWaker({ ...env, sleep: async () => {} });
+  const w = env.waker;
   for (let i = 0; i < 3; i++) {
-    env.probes.answers.push(false, true);
-    assert.equal((await w.wake({})).status, 'awake');
+    assert.equal((await w.wake({})).status, 'sent');
   }
   const ctrs = env.sent.map((s) => s.buf.readBigUInt64BE(1));
   assert.equal(ctrs.length, 3);
@@ -357,14 +292,12 @@ test('counter strictly increases within the same millisecond', async () => {
 test('counter persists across restarts and beats a lagging clock', async () => {
   const fs1 = fakeFs({ '/data/ctr': '5000000\n' });
   const env = fakeEnv({ fs: fs1 });
-  env.probes.answers.push(false, true);
-  assert.equal((await env.waker.wake({})).status, 'awake');
+  assert.equal((await env.waker.wake({})).status, 'sent');
   const c1 = env.sent[0].buf.readBigUInt64BE(1);
   assert.equal(c1, 5000001n, 'persisted+1 wins over Date.now()');
   assert.equal(fs1.files['/data/ctr'].trim(), '5000001');
   // new waker instance (restart) on the same file
   const env2 = fakeEnv({ fs: fs1 });
-  env2.probes.answers.push(false, true);
   await env2.waker.wake({});
   assert.equal(env2.sent[0].buf.readBigUInt64BE(1), 5000002n);
 });
@@ -376,13 +309,11 @@ test('counter is written before the frame is sent; unwritable counter blocks sen
   const send = env.dgram.createSocket;
   env.dgram.createSocket = () => { const s = send(); const o = s.send; s.send = (...a) => { persistedAtSend = fs1.files['/data/ctr']; o(...a); }; return s; };
   env.waker = wake.createWaker(env);
-  env.probes.answers.push(false, true);
   await env.waker.wake({});
   assert.equal(persistedAtSend.trim(), String(env.sent[0].buf.readBigUInt64BE(1)));
   const bad = fakeFs();
   bad.openSync = () => { throw new Error('EROFS'); };
   const env2 = fakeEnv({ fs: bad });
-  env2.probes.answers.push(false);
   const r = await env2.waker.wake({});
   assert.equal(r.status, 'not_sent');
   assert.equal(env2.sent.length, 0);
@@ -391,7 +322,6 @@ test('counter is written before the frame is sent; unwritable counter blocks sen
 test('counter write fsyncs the temp file before rename and the directory after', async () => {
   const fs1 = fakeFs({ '/data': '' });
   const env = fakeEnv({ fs: fs1 });
-  env.probes.answers.push(false, true);
   await env.waker.wake({});
   assert.deepEqual(fs1.ops, ['open /data/ctr.tmp', 'write /data/ctr.tmp', 'fsync /data/ctr.tmp', 'rename /data/ctr', 'open /data', 'fsync /data']);
   // directory fsync is best effort
@@ -399,14 +329,12 @@ test('counter write fsyncs the temp file before rename and the directory after',
   const open = fs2.openSync;
   fs2.openSync = (p, ...a) => { if (p === '/data') throw new Error('EISDIR'); return open(p, ...a); };
   const env2 = fakeEnv({ fs: fs2 });
-  env2.probes.answers.push(false, true);
-  assert.equal((await env2.waker.wake({})).status, 'awake');
+  assert.equal((await env2.waker.wake({})).status, 'sent');
 });
 
 test('unreadable or invalid counter file blocks the send; missing file is a fresh start', async () => {
   for (const content of ['garbage', '', '12x', '-5']) {
     const env = fakeEnv({ fs: fakeFs({ '/data/ctr': content }) });
-    env.probes.answers.push(false);
     const r = await env.waker.wake({});
     assert.equal(r.status, 'not_sent', JSON.stringify(content));
     assert.equal(env.sent.length, 0);
@@ -415,15 +343,13 @@ test('unreadable or invalid counter file blocks the send; missing file is a fres
   const eacces = fakeFs();
   eacces.readFileSync = () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); };
   const env = fakeEnv({ fs: eacces });
-  env.probes.answers.push(false);
   assert.equal((await env.waker.wake({})).status, 'not_sent');
   assert.equal(env.sent.length, 0);
   const fresh = fakeEnv({ fs: fakeFs() });
-  fresh.probes.answers.push(false, true);
-  assert.equal((await fresh.waker.wake({})).status, 'awake');
+  assert.equal((await fresh.waker.wake({})).status, 'sent');
 });
 
-test('socket close throwing on error still settles and clears busy', async () => {
+test('socket close throwing on error still settles', async () => {
   const env = fakeEnv();
   let closes = 0;
   env.dgram = {
@@ -435,36 +361,18 @@ test('socket close throwing on error still settles and clears busy', async () =>
     },
   };
   env.waker = wake.createWaker(env);
-  env.probes.answers.push(false);
   assert.equal((await env.waker.wake({})).status, 'not_sent');
   assert.ok(closes >= 1);
-  env.probes.answers.push(true);
-  assert.equal((await env.waker.wake({})).status, 'already_awake');
+  assert.equal((await env.waker.wake({})).status, 'not_sent', 'a second wake settles too');
 });
 
-test('wake timeout starts after the UDP send, not before the preflight probe', async () => {
-  const env = fakeEnv({ config: { SPOCK_WAKE_TIMEOUT_MS: '4000' } });
-  let n = 0;
-  env.fetch = async () => { n++; if (n === 1) env.clock.advance(3000); throw new Error('timeout'); };
-  env.waker = wake.createWaker(env);
-  const r = await env.waker.wake({});
-  assert.equal(r.status, 'timeout');
-  assert.deepEqual(env.sleeps, [3000, 1000]);
-});
-
-test('garbage numeric config falls back to defaults', async () => {
-  const env = fakeEnv({ config: { SPOCK_WAKE_TIMEOUT_MS: 'garbage', SPOCK_PIN_COOLDOWN_MS: '-1', ESP_PORT: 'NaN' } });
-  const r = await env.waker.wake({ pin: PIN });
-  assert.equal(r.status, 'timeout');
-  assert.equal(env.sleeps.reduce((a, b) => a + b, 0), 120000);
-  assert.equal(r.retryAfterMs, undefined, 'cooldown falls back to off');
+test('garbage ESP_PORT falls back to the default', async () => {
+  const env = fakeEnv({ config: { ESP_PORT: 'NaN' } });
+  assert.equal((await env.waker.wake({})).status, 'sent');
   assert.equal(env.sent[0].port, 9);
-  const z = fakeEnv({ config: { SPOCK_WAKE_TIMEOUT_MS: '0' } });
-  assert.equal((await z.waker.wake({})).status, 'timeout');
-  assert.equal(z.sleeps.reduce((a, b) => a + b, 0), 120000);
 });
 
-test('socket error (bind failure) settles the send and clears busy', async () => {
+test('socket error (bind failure) settles the send', async () => {
   const env = fakeEnv();
   let closed = 0;
   env.dgram = {
@@ -476,32 +384,11 @@ test('socket error (bind failure) settles the send and clears busy', async () =>
     },
   };
   env.waker = wake.createWaker(env);
-  env.probes.answers.push(false);
   const r = await env.waker.wake({});
   assert.equal(r.status, 'not_sent');
   assert.equal(closed, 1);
-  env.probes.answers.push(true);
-  assert.equal((await env.waker.wake({})).status, 'already_awake', 'busy cleared');
-});
-
-test('deadline bounds sleeps and ignores a probe answer after it', async () => {
-  const env = fakeEnv({ config: { SPOCK_WAKE_TIMEOUT_MS: '4000' } });
-  const r = await env.waker.wake({});
-  assert.equal(r.status, 'timeout');
-  assert.deepEqual(env.sleeps, [3000, 1000]);
-  assert.ok(r.elapsedMs <= 4000, `elapsed ${r.elapsedMs}`);
-  // a probe that answers only after the deadline does not count
-  const env2 = fakeEnv({ config: { SPOCK_WAKE_TIMEOUT_MS: '4000' } });
-  let n = 0;
-  env2.fetch = async (url, init) => {
-    n++;
-    if (n === 1) throw new Error('timeout');
-    env2.clock.advance(2000);
-    return { status: 200, init };
-  };
-  env2.waker = wake.createWaker(env2);
-  const r2 = await env2.waker.wake({});
-  assert.equal(r2.status, 'timeout');
+  assert.equal((await env.waker.wake({})).status, 'not_sent', 'a second wake settles too');
+  assert.equal(closed, 2);
 });
 
 test('every wake requires an https or localhost Origin', async () => {
@@ -519,7 +406,6 @@ test('every wake requires an https or localhost Origin', async () => {
   }
   for (const [origin, host] of [['https://foundation1:3000', 'foundation1:3000'], ['http://localhost:5173', 'localhost:5173'], ['http://127.0.0.1:3000', '127.0.0.1:3000']]) {
     const env = fakeEnv();
-    env.probes.answers.push(true);
     const res = fakeRes();
     await handlerFor(env, { allowedHosts: [host] })(fakeReq({ headers: { origin, host }, body: JSON.stringify({ pin: PIN }) }), res);
     assert.equal(res.status, 200, origin);
@@ -533,14 +419,13 @@ test('stale failed-auth record is reset before counting', async () => {
   for (let i = 0; i < 4; i++) await bad();
   env.clock.advance(60_001);
   for (let i = 0; i < 4; i++) await bad();
-  env.probes.answers.push(true);
   const res = fakeRes();
   await h(fakeReq({ body: '{}' }), res);
   assert.equal(res.status, 200);
 });
 
-test('lockout and PIN cooldown responses carry retryAfterMs', async () => {
-  const env = fakeEnv({ config: { SPOCK_WAKE_TIMEOUT_MS: '3000', SPOCK_PIN_COOLDOWN_MS: '300000' } });
+test('lockout response carries retryAfterMs', async () => {
+  const env = fakeEnv();
   const h = handlerFor(env);
   for (let i = 0; i < 5; i++) await h(fakeReq({ headers: { authorization: 'Bearer wrong' }, body: '{}' }), fakeRes());
   env.clock.advance(10_000);
@@ -549,16 +434,7 @@ test('lockout and PIN cooldown responses carry retryAfterMs', async () => {
   assert.equal(locked.status, 429);
   assert.equal(JSON.parse(locked.body).retryAfterMs, 50_000);
   assert.equal(JSON.parse(locked.body).status, 'locked_out');
-  // PIN timeout reports the cooldown, and the next PIN request is refused with the remainder
-  const t = fakeRes();
-  await h(fakeReq({ body: JSON.stringify({ pin: PIN }), ip: '10.0.0.77' }), t);
-  assert.equal(JSON.parse(t.body).status, 'timeout');
-  assert.equal(JSON.parse(t.body).retryAfterMs, 300_000);
-  env.clock.advance(1000);
-  const c = fakeRes();
-  await h(fakeReq({ body: JSON.stringify({ pin: PIN }), ip: '10.0.0.77' }), c);
-  assert.equal(c.status, 429);
-  assert.equal(JSON.parse(c.body).retryAfterMs, 299_000);
+  assert.equal(env.sent.length, 0);
 });
 
 test('oversized body: client receives 413 over a real socket', async () => {

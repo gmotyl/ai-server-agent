@@ -112,13 +112,11 @@ const SPOCK_WAKE_TOKEN = spockCfg('SPOCK_WAKE_TOKEN');
 const spockWaker = spockWake.createWaker({
   config: {
     FRAME_KEY: spockCfg('FRAME_KEY'), ESP_IP: spockCfg('ESP_IP'), ESP_PORT: spockCfg('ESP_PORT'),
-    SPOCK_URL: spockCfg('SPOCK_URL'), SPOCK_STEPS_JSON: spockCfg('SPOCK_STEPS_JSON'),
-    SPOCK_WAKE_TIMEOUT_MS: spockCfg('SPOCK_WAKE_TIMEOUT_MS'), SPOCK_PIN_COOLDOWN_MS: spockCfg('SPOCK_PIN_COOLDOWN_MS'),
+    SPOCK_STEPS_JSON: spockCfg('SPOCK_STEPS_JSON'),
     SPOCK_COUNTER_FILE: spockCfg('SPOCK_COUNTER_FILE') || path.join(AGENT_HOME, 'data', 'spock-wake-counter'),
   },
   dgram,
   fs,
-  fetch: (...a) => fetch(...a),
   log: (m) => console.log(`[panel] ${m}`),
 });
 const spockWakeHandler = spockWake.createWakeHandler({

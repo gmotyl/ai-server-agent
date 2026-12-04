@@ -1,6 +1,6 @@
 'use strict';
-// SPOCK wake: seal a step list into an AES-GCM UDP frame for the ESP32 waker,
-// then poll the tailnet health URL. Deps (dgram/fetch/clock) are injected for tests.
+// SPOCK wake: seal a step list into an AES-GCM UDP frame for the ESP32 waker and send it.
+// Send-and-forget: no health probe, no wait. Deps (dgram/clock/fs) are injected for tests.
 
 const crypto = require('crypto');
 const path = require('path');
@@ -8,12 +8,8 @@ const path = require('path');
 const VER = 0x01;
 const OP = { KEY: 0x01, PAUSE: 0x02, TEXT: 0x03, GUI: 0x04 };
 const HID = { ESCAPE: 0x29, SPACE: 0x2c, ENTER: 0x28 };
-const PROBE_INTERVAL_MS = 3000;
-const PROBE_TIMEOUT_MS = 2500;
 const BODY_MAX = 1024;
 const PIN_RE = /^[\x20-\x7e]{1,64}$/;
-const PIN_WARNING = 'PIN may not have worked, check the screen';
-const TIMEOUT_HINT = 'Not answering: SPOCK may be hibernated or off, PIN wrong, WSL not started after sign-in, or Windows Tailscale not in unattended mode';
 
 // --- Frame ---
 
@@ -52,67 +48,35 @@ function encodeSteps(steps, pin = '') {
   }));
 }
 
-// Space wakes from Modern Standby (F15 does not). Escape does not cancel the Hello face scan;
-// the PIN prompt appears ~8 s after wake, so wait it out, then Escape x3 to leave a
-// "Sign-in options" view if one is shown instead, then type the PIN.
-const DEFAULT_PIN_STEPS = [
-  { key: HID.SPACE }, { pause: 8000 },
-  { key: HID.ESCAPE }, { pause: 300 }, { key: HID.ESCAPE }, { pause: 300 }, { key: HID.ESCAPE }, { pause: 700 },
-  { text: '$PIN' }, { key: HID.ENTER },
-];
+// Space wakes from Modern Standby (F15 does not) and brings up the sign-in screen;
+// 1.5 s later the PIN field takes the typed PIN, then Enter.
+const DEFAULT_PIN_STEPS = [{ key: HID.SPACE }, { pause: 1500 }, { text: '$PIN' }, { key: HID.ENTER }];
 const WAKE_STEPS = [{ key: HID.SPACE }];
-
-// Firmware taps a key as 40 ms down + 40 ms up.
-const TAP_MS = 80;
-const FORCE_CHECK_SLACK_MS = 2000;
-
-// How long the ESP needs to play the steps (text counts one tap per character).
-function stepsDurationMs(steps, pin = '') {
-  return steps.reduce((ms, s) => {
-    if (s.pause !== undefined) return ms + s.pause;
-    if (typeof s.text === 'string') return ms + TAP_MS * (s.text === '$PIN' ? pin : s.text).length;
-    return ms + TAP_MS;
-  }, 0);
-}
 
 // --- Waker ---
 
-// Positive integer or the default (NaN/garbage/<=0 would break the polling loop).
+// Positive integer or the default (NaN/garbage/<=0 falls back).
 function posInt(v, def) {
   const n = parseInt(v, 10);
   return Number.isFinite(n) && n > 0 ? n : def;
 }
 
-// Non-negative integer or the default; 0 is a valid "off".
-function nonNegInt(v, def) {
-  const n = parseInt(v, 10);
-  return Number.isFinite(n) && n >= 0 ? n : def;
-}
-
 function createWaker(deps) {
   const cfg = deps.config || {};
   const dgram = deps.dgram;
-  const doFetch = deps.fetch;
   const now = deps.clock ? deps.clock.now : Date.now;
   const fs = deps.fs || require('fs');
   const counterFile = cfg.SPOCK_COUNTER_FILE || '';
-  const sleep = deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
   const baseLog = deps.log || (() => {});
-  const timeoutMs = posInt(cfg.SPOCK_WAKE_TIMEOUT_MS, 120000);
-  // A timeout does not mean a wrong PIN, and Windows locks out wrong PINs itself: off by default.
-  const cooldownMs = nonNegInt(cfg.SPOCK_PIN_COOLDOWN_MS, 0);
   const espPort = posInt(cfg.ESP_PORT, 9);
   const keyHex = cfg.FRAME_KEY || '';
   const key = /^[0-9a-fA-F]{64}$/.test(keyHex) ? Buffer.from(keyHex, 'hex') : null;
-  const spockUrl = (cfg.SPOCK_URL || '').replace(/\/+$/, '');
   let pinSteps = DEFAULT_PIN_STEPS;
   if (cfg.SPOCK_STEPS_JSON) {
     try { pinSteps = JSON.parse(cfg.SPOCK_STEPS_JSON); encodeSteps(pinSteps, ''); } catch { pinSteps = null; }
   }
-  const ready = !!(key && cfg.ESP_IP && spockUrl && pinSteps);
+  const ready = !!(key && cfg.ESP_IP && pinSteps);
 
-  let busy = false;
-  let cooldownUntil = 0;
   let lastCounter = 0n;
 
   // Redacts the PIN from anything logged.
@@ -122,15 +86,6 @@ function createWaker(deps) {
       if (pin) s = s.split(pin).join('[redacted]');
       baseLog(s);
     };
-  }
-
-  async function probe(ms = PROBE_TIMEOUT_MS) {
-    try {
-      // SPOCK's panel answers 200 locally and 401 to everyone else; anything else
-      // (proxy 5xx, redirects, 404) is not the panel.
-      const r = await doFetch(`${spockUrl}/api/health`, { signal: AbortSignal.timeout(Math.max(1, ms)) });
-      return !!(r && (r.status === 200 || r.status === 401));
-    } catch { return false; }
   }
 
   // Missing file = fresh start; any other read error or bad content throws so nothing is sent.
@@ -186,61 +141,21 @@ function createWaker(deps) {
     });
   }
 
-  // force: skip the preflight probe (WSL can answer while the screen is off and locked),
-  // send, wait for the steps to play, then probe once.
-  async function wake({ pin, force = false } = {}) {
+  // Send the frame and report at once; SPOCK's state is the status endpoint's job.
+  // Concurrent wakes are fine: nextCounter() is synchronous, so each frame gets its own counter.
+  async function wake({ pin } = {}) {
     if (!ready) return { status: 'not_configured' };
     if (pin && !pinSteps.some((s) => s.text === '$PIN')) return { status: 'steps_missing_pin', message: 'Configured steps contain no $PIN text step' };
-    if (busy) return { status: 'busy', message: 'A wake is already running' };
-    if (pin && now() < cooldownUntil) {
-      return { status: 'cooldown', message: PIN_WARNING, retryAfterMs: cooldownUntil - now() };
-    }
-    busy = true;
     const log = logger(pin);
-    const t0 = now();
-    let deadline;
     try {
-      if (!force && await probe()) return { status: 'already_awake', elapsedMs: now() - t0 };
-      const steps = pin ? pinSteps : WAKE_STEPS;
-      try {
-        const frame = sealFrame(key, nextCounter(), encodeSteps(steps, pin));
-        await sendUdp(frame);
-      } catch (err) {
-        log('spock-wake: frame not sent:', err);
-        return { status: 'not_sent', message: 'frame not sent' };
-      }
-      if (force) {
-        log(`spock-wake: frame sent (${pin ? 'with text' : 'wake key'}, forced), checking once`);
-        await sleep(stepsDurationMs(steps, pin) + FORCE_CHECK_SLACK_MS);
-        const up = await probe();
-        const r = { status: up ? 'awake' : 'not_responding', forced: true, elapsedMs: now() - t0 };
-        log(`spock-wake: forced check ${r.status}`);
-        return r;
-      }
-      // polling window starts after the send, not before the preflight probe
-      deadline = now() + timeoutMs;
-      log(`spock-wake: frame sent (${pin ? 'with text' : 'wake key'}), polling`);
-      let probes = 0;
-      for (;;) {
-        if (deadline - now() <= 0) break;
-        await sleep(Math.min(PROBE_INTERVAL_MS, deadline - now()));
-        const left = deadline - now();
-        if (left <= 0) break;
-        probes++;
-        const up = await probe(Math.min(PROBE_TIMEOUT_MS, left));
-        if (up && now() <= deadline) return { status: 'awake', elapsedMs: now() - t0, probes };
-      }
-      const out = { status: 'timeout', elapsedMs: now() - t0, probes, message: TIMEOUT_HINT };
-      if (pin && cooldownMs > 0) {
-        cooldownUntil = now() + cooldownMs;
-        out.message = `${PIN_WARNING}. ${TIMEOUT_HINT}`;
-        out.retryAfterMs = cooldownMs;
-      }
-      log(`spock-wake: timeout after ${out.elapsedMs} ms`);
-      return out;
-    } finally {
-      busy = false;
+      const frame = sealFrame(key, nextCounter(), encodeSteps(pin ? pinSteps : WAKE_STEPS, pin));
+      await sendUdp(frame);
+    } catch (err) {
+      log('spock-wake: frame not sent:', err);
+      return { status: 'not_sent', message: 'frame not sent' };
     }
+    log(`spock-wake: frame sent (${pin ? 'with text' : 'wake key'})`);
+    return { status: 'sent' };
   }
 
   return { wake, ready };
@@ -356,12 +271,10 @@ function createWakeHandler({ waker, token, allowedHosts = [], now = Date.now, lo
       if (typeof body.pin !== 'string' || !PIN_RE.test(body.pin)) return send(res, 400, { error: 'Invalid PIN' });
       pin = body.pin;
     }
-    if (body && body.force !== undefined && typeof body.force !== 'boolean') return send(res, 400, { error: 'Invalid force' });
-    const force = !!(body && body.force);
     try {
-      const r = await waker.wake({ pin, force });
+      const r = await waker.wake({ pin });
       if (r.status === 'steps_missing_pin') return send(res, 500, { error: 'steps_missing_pin' });
-      const http = { not_configured: 503, busy: 409, cooldown: 429, not_sent: 502 }[r.status] || 200;
+      const http = { not_configured: 503, not_sent: 502 }[r.status] || 200;
       return send(res, http, r);
     } catch (err) {
       let m = err && err.message ? String(err.message) : 'error';
@@ -374,4 +287,4 @@ function createWakeHandler({ waker, token, allowedHosts = [], now = Date.now, lo
   return handle;
 }
 
-module.exports = { sealFrame, encodeSteps, stepsDurationMs, createWaker, createWakeHandler, isWakePath, DEFAULT_PIN_STEPS };
+module.exports = { sealFrame, encodeSteps, createWaker, createWakeHandler, isWakePath, DEFAULT_PIN_STEPS };
