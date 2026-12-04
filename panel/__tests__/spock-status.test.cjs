@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { createProber } = require('../spock-status.cjs');
+const { createProber, createSsh } = require('../spock-status.cjs');
 
 // Fake clock with manual timers: fire(ms) advances time and runs due timers.
 function fakeClock() {
@@ -58,6 +58,29 @@ function fakeFetch(answers = []) {
   return f;
 }
 
+// Fake callback-style execFile: answers is a queue of { err, out } or 'hang' (settled by hand
+// through execFile.pending). Default answer: exit 0 with `unlocked`.
+function fakeExecFile(answers = []) {
+  const f = (file, args, opts, cb) => {
+    f.calls.push({ file, args, opts });
+    const a = answers.length ? answers.shift() : { out: 'unlocked\n' };
+    if (a === 'hang') { f.pending.push(cb); return; }
+    queueMicrotask(() => cb(a.err || null, a.out || '', ''));
+  };
+  f.calls = [];
+  f.pending = [];
+  return f;
+}
+
+const SSH_CFG = {
+  SPOCK_SSH_USER: 'greg',
+  SPOCK_SSH_KEY: '/keys/spock',
+  SPOCK_SSH_KNOWN_HOSTS: '/keys/known',
+};
+
+const exitErr = (code) => Object.assign(new Error(`exit ${code}`), { code });
+const timeoutErr = () => Object.assign(new Error('killed'), { killed: true, signal: 'SIGKILL', code: null });
+
 const tick = () => new Promise((r) => setImmediate(r));
 
 function make(over = {}) {
@@ -65,7 +88,8 @@ function make(over = {}) {
   const net = over.net || fakeNet();
   const fetch = over.fetch || fakeFetch();
   const config = { SPOCK_WIN_PROBE: '10.0.0.5:3389', SPOCK_URL: 'https://spock.test', ...over.config };
-  return { clock, net, fetch, prober: createProber({ config, net, fetch, clock }) };
+  const execFile = over.execFile || fakeExecFile();
+  return { clock, net, fetch, execFile, prober: createProber({ config, net, fetch, clock, execFile }) };
 }
 
 test('windows up on TCP connect, down on timeout', async () => {
@@ -147,4 +171,106 @@ test('default Windows probe target', async () => {
   const e = make({ config: { SPOCK_WIN_PROBE: undefined } });
   await e.prober.windowsUp();
   assert.deepEqual(e.net.calls[0], { host: '100.70.41.116', port: 445 });
+});
+
+test('ssh argv is fixed and the verb is last', async () => {
+  const execFile = fakeExecFile([{ out: 'locked\n' }, { out: '' }]);
+  const ssh = createSsh({ config: { SPOCK_WIN_PROBE: '10.0.0.5:3389', ...SSH_CFG }, execFile });
+  assert.equal(ssh.configured, true);
+  assert.deepEqual(await ssh.run('lock-state'), { ok: true, out: 'locked\n' });
+  await ssh.run('start-wsl');
+  const base = ['-i', '/keys/spock', '-p', '2222', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+    '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=/keys/known', 'greg@10.0.0.5'];
+  assert.deepEqual(execFile.calls[0], { file: 'ssh', args: [...base, 'lock-state'], opts: { timeout: 10000, killSignal: 'SIGKILL' } });
+  assert.deepEqual(execFile.calls[1].args, [...base, 'start-wsl']);
+
+  // Explicit host and port win over the probe host.
+  const ex2 = fakeExecFile();
+  const ssh2 = createSsh({ config: { ...SSH_CFG, SPOCK_SSH_HOST: 'spock.lan', SPOCK_SSH_PORT: '2200' }, execFile: ex2 });
+  await ssh2.run('lock-state');
+  assert.deepEqual(ex2.calls[0].args.slice(2, 4), ['-p', '2200']);
+  assert.equal(ex2.calls[0].args.at(-2), 'greg@spock.lan');
+
+  // Anything but the two verbs is refused without running ssh.
+  for (const bad of ['whoami', 'lock-state; rm -rf /', '', undefined]) {
+    await assert.rejects(ssh2.run(bad));
+  }
+  assert.equal(ex2.calls.length, 1);
+});
+
+test('locked maps locked/unlocked output, else null', async () => {
+  const cases = [
+    [{ out: 'locked\r\n' }, true],
+    [{ out: '  unlocked\n' }, false],
+    [{ out: 'LOCKED' }, null],
+    [{ out: 'maybe' }, null],
+    [{ out: 'locked', err: exitErr(2) }, null],
+    [{ err: timeoutErr() }, null],
+  ];
+  for (const [ans, want] of cases) {
+    const e = make({ config: SSH_CFG, execFile: fakeExecFile([ans]) });
+    const s = await e.prober.status();
+    assert.equal(s.windows, true);
+    assert.equal(s.locked, want, JSON.stringify(ans));
+    assert.equal(e.execFile.calls[0].args.at(-1), 'lock-state');
+  }
+});
+
+test('lock-state runs at most every 5 s', async () => {
+  const e = make({ config: SSH_CFG });
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await e.prober.status()).locked, false);
+    e.clock.advance(1000);
+  }
+  assert.equal(e.execFile.calls.length, 1);
+  await e.prober.status();
+  assert.equal(e.execFile.calls.length, 2);
+
+  // Overlapping calls share one in-flight run.
+  const h = make({ config: SSH_CFG, execFile: fakeExecFile(['hang']) });
+  const a = h.prober.status();
+  const b = h.prober.status();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(h.execFile.calls.length, 1);
+  h.execFile.pending[0](null, 'locked\n', '');
+  const [ra, rb] = await Promise.all([a, b]);
+  assert.equal(ra.locked, true);
+  assert.equal(rb.locked, true);
+  assert.equal(h.execFile.calls.length, 1);
+});
+
+test('no ssh call while Windows is down', async () => {
+  const e = make({ config: SSH_CFG, net: fakeNet('error') });
+  const s = await e.prober.status();
+  assert.equal(s.windows, false);
+  assert.equal(s.locked, null);
+  assert.equal(e.execFile.calls.length, 0);
+});
+
+test('unconfigured ssh gives null lock and not_configured start', async () => {
+  for (const drop of ['SPOCK_SSH_USER', 'SPOCK_SSH_KEY', 'SPOCK_SSH_KNOWN_HOSTS']) {
+    const cfg = { ...SSH_CFG, [drop]: '' };
+    assert.equal(createSsh({ config: cfg, execFile: fakeExecFile() }).configured, false, drop);
+    const e = make({ config: cfg });
+    assert.equal((await e.prober.status()).locked, null);
+    assert.deepEqual(await e.prober.startWsl(), { status: 'not_configured' });
+    assert.equal(e.execFile.calls.length, 0);
+  }
+});
+
+test('startWsl returns windows_down, started or failed', async () => {
+  const down = make({ config: SSH_CFG, net: fakeNet('error') });
+  assert.deepEqual(await down.prober.startWsl(), { status: 'windows_down' });
+  assert.equal(down.execFile.calls.length, 0);
+
+  const ok = make({ config: SSH_CFG, execFile: fakeExecFile([{ out: '' }]) });
+  assert.deepEqual(await ok.prober.startWsl(), { status: 'started' });
+  assert.equal(ok.execFile.calls.length, 1);
+  assert.equal(ok.execFile.calls[0].args.at(-1), 'start-wsl');
+
+  const fail = make({ config: SSH_CFG, execFile: fakeExecFile([{ err: exitErr(1) }]) });
+  assert.deepEqual(await fail.prober.startWsl(), { status: 'failed' });
+
+  const slow = make({ config: SSH_CFG, execFile: fakeExecFile([{ err: timeoutErr() }]) });
+  assert.deepEqual(await slow.prober.startWsl(), { status: 'failed' });
 });

@@ -1,13 +1,16 @@
 'use strict';
-// SPOCK status: is Windows reachable (TCP connect) and is the WSL panel up (HTTP health)?
-// Each probe is cached and single-flight, so many polling tabs cost one probe.
-// Deps (net/fetch/ssh/clock) are injected for tests.
+// SPOCK status: is Windows reachable (TCP connect), is the WSL panel up (HTTP health) and is
+// the screen locked (SSH `lock-state`)? Each probe is cached and single-flight, so many polling
+// tabs cost one probe. Deps (net/fetch/execFile/ssh/clock) are injected for tests.
 
 const DEFAULT_WIN_PROBE = '100.70.41.116:445';
 const PROBE_TIMEOUT_MS = 900;
 const FAST_CACHE_MS = 1000;
-// Lock-state cache for the SSH probe (Task 3).
 const LOCK_CACHE_MS = 5000;
+const SSH_TIMEOUT_MS = 10000;
+const DEFAULT_SSH_PORT = '2222';
+// The only commands the forced-command script on SPOCK accepts.
+const SSH_VERBS = new Set(['lock-state', 'start-wsl']);
 
 // "host:port" -> { host, port }; garbage falls back to the default target.
 function parseTarget(v) {
@@ -34,6 +37,41 @@ function cached(fn, ttl, now) {
   };
 }
 
+// SSH client for the two fixed verbs. Runs the ssh binary via execFile (no shell); the host
+// key is pinned through UserKnownHostsFile. Resolves { ok, out }: ok = exit 0 within the timeout.
+function createSsh({ config, execFile } = {}) {
+  const cfg = config || {};
+  const exec = execFile || require('child_process').execFile;
+  const host = cfg.SPOCK_SSH_HOST || parseTarget(cfg.SPOCK_WIN_PROBE || DEFAULT_WIN_PROBE).host;
+  const port = String(cfg.SPOCK_SSH_PORT || DEFAULT_SSH_PORT);
+  const user = cfg.SPOCK_SSH_USER || '';
+  const key = cfg.SPOCK_SSH_KEY || '';
+  const knownHosts = cfg.SPOCK_SSH_KNOWN_HOSTS || '';
+  const configured = Boolean(user && key && knownHosts && host);
+
+  function run(verb) {
+    if (!SSH_VERBS.has(verb)) return Promise.reject(new Error('unknown ssh verb'));
+    if (!configured) return Promise.reject(new Error('ssh not configured'));
+    const args = [
+      '-i', key, '-p', port,
+      '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+      '-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${knownHosts}`,
+      `${user}@${host}`, verb,
+    ];
+    return new Promise((resolve) => {
+      try {
+        exec('ssh', args, { timeout: SSH_TIMEOUT_MS, killSignal: 'SIGKILL' }, (err, stdout) => {
+          resolve({ ok: !err, out: String(stdout || '') });
+        });
+      } catch {
+        resolve({ ok: false, out: '' });
+      }
+    });
+  }
+
+  return { configured, run };
+}
+
 function createProber(deps) {
   const cfg = deps.config || {};
   const net = deps.net || require('net');
@@ -43,6 +81,7 @@ function createProber(deps) {
   const setT = clock.setTimeout || setTimeout;
   const clearT = clock.clearTimeout || clearTimeout;
   const target = parseTarget(cfg.SPOCK_WIN_PROBE || DEFAULT_WIN_PROBE);
+  const ssh = deps.ssh || createSsh({ config: cfg, execFile: deps.execFile });
   const healthUrl = cfg.SPOCK_URL ? `${String(cfg.SPOCK_URL).replace(/\/+$/, '')}/api/health` : '';
 
   // TCP connect within PROBE_TIMEOUT_MS = up; the socket is always destroyed.
@@ -84,18 +123,40 @@ function createProber(deps) {
   const windowsUp = cached(probeWindows, FAST_CACHE_MS, now);
   const wslUp = cached(probeWsl, FAST_CACHE_MS, now);
 
+  // `locked` / `unlocked` -> true / false; anything else, a non-zero exit or a timeout -> null.
+  async function probeLock() {
+    const r = await ssh.run('lock-state').catch(() => null);
+    if (!r || !r.ok) return null;
+    const v = r.out.trim();
+    if (v === 'locked') return true;
+    if (v === 'unlocked') return false;
+    return null;
+  }
+  const lockState = cached(probeLock, LOCK_CACHE_MS, now);
+
   async function status() {
     const [windows, wsl] = await Promise.all([windowsUp(), wslUp()]);
-    // Lock state via SSH arrives in Task 3; unknown until then.
-    return { windows, wsl, locked: null, at: now() };
+    // Only ask SPOCK over SSH while Windows answers; otherwise the state is unknown.
+    const locked = windows && ssh.configured ? await lockState() : null;
+    return { windows, wsl, locked, at: now() };
   }
 
   async function startWsl() {
-    // SSH start-wsl arrives in Task 3.
-    return { status: 'not_configured' };
+    if (!ssh.configured) return { status: 'not_configured' };
+    if (!(await windowsUp())) return { status: 'windows_down' };
+    const r = await ssh.run('start-wsl').catch(() => null);
+    return { status: r && r.ok ? 'started' : 'failed' };
   }
 
   return { status, windowsUp, startWsl };
 }
 
-module.exports = { createProber, DEFAULT_WIN_PROBE, PROBE_TIMEOUT_MS, FAST_CACHE_MS, LOCK_CACHE_MS };
+module.exports = {
+  createProber,
+  createSsh,
+  DEFAULT_WIN_PROBE,
+  PROBE_TIMEOUT_MS,
+  FAST_CACHE_MS,
+  LOCK_CACHE_MS,
+  SSH_TIMEOUT_MS,
+};
