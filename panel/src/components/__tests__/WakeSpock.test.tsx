@@ -155,10 +155,48 @@ describe('WakeSpock', () => {
     expect(screen.getByText(/token rejected/i)).toBeTruthy()
 
     fill('Wake token', 'good')
-    await tick(0)
+    // the new token is debounced before polling restarts
+    await tick(999)
+    expect(calls(fetchMock, '/api/spock/status')).toHaveLength(1)
+    await tick(1)
     expect(calls(fetchMock, '/api/spock/status')).toHaveLength(2)
     await tick(1000)
     expect(calls(fetchMock, '/api/spock/status')).toHaveLength(3)
+    expect(screen.queryByText(/token rejected/i)).toBeNull()
+  })
+
+  it('typing a token char by char does not send a request per keystroke', async () => {
+    const fetchMock = mockApi()
+    render(<WakeSpock />)
+    await tick(0)
+    const full = 'abcdefgh'
+    for (let i = 1; i <= full.length; i++) {
+      fill('Wake token', full.slice(0, i))
+      await tick(300)
+    }
+    expect(calls(fetchMock, '/api/spock/status')).toHaveLength(0)
+    await tick(700)
+    const sent = calls(fetchMock, '/api/spock/status')
+    expect(sent).toHaveLength(1)
+    expect((sent[0][1].headers as Record<string, string>).Authorization).toBe('Bearer abcdefgh')
+  })
+
+  it('aborts a status request that hangs and keeps polling', async () => {
+    let hang = true
+    const fetchMock = mockApi({ status: () => (hang ? new Promise<Response>(() => {}) : jsonResponse(200, UP)) })
+    localStorage.setItem('spockWakeToken', 'tok')
+    render(<WakeSpock />)
+    await tick(4900)
+    expect(calls(fetchMock, '/api/spock/status')).toHaveLength(1)
+    await tick(100)
+    // the hung request was dropped and the next poll went out
+    expect(screen.getByText('Status request timed out')).toBeTruthy()
+    expect(calls(fetchMock, '/api/spock/status')).toHaveLength(2)
+    hang = false
+    await tick(6000)
+    expect(calls(fetchMock, '/api/spock/status').length).toBeGreaterThanOrEqual(3)
+    expect(screen.queryByText('Status request timed out')).toBeNull()
+    expect(screen.getByTestId('row-windows').textContent).toMatch(/up/)
   })
 
   it('stops polling on a 429 lockout until the countdown ends', async () => {
@@ -219,9 +257,12 @@ describe('WakeSpock', () => {
     expect(button(/wake spock/i).disabled).toBe(true)
     expect(button(/start wsl/i).disabled).toBe(true)
     expect(screen.getByText(/requests are locked for 45s/i)).toBeTruthy()
+    expect(screen.getByText(/locked out/i)).toBeTruthy()
     await tick(46000)
     expect(button(/wake spock/i).disabled).toBe(false)
     expect(screen.queryByText(/requests are locked for/i)).toBeNull()
+    // the stale lockout message is cleared when the countdown ends
+    expect(screen.queryByText(/locked out/i)).toBeNull()
   })
 
   it('start button disabled while Windows is down', async () => {
@@ -267,11 +308,14 @@ describe('WakeSpock', () => {
   })
 
   it('no cancel, send anyway or cooldown UI', async () => {
+    // keep the wake pending so any in-flight UI (timer, cancel) would be visible
+    mockApi({ wake: () => new Promise<Response>(() => {}) })
     localStorage.setItem('spockWakeToken', 'tok')
     localStorage.setItem('spockWakePin', '1234')
     render(<WakeSpock />)
     await tick(0)
     await act(async () => { fireEvent.click(button(/wake spock/i)) })
+    await tick(3000)
     expect(screen.queryByRole('button', { name: /cancel/i })).toBeNull()
     expect(screen.queryByRole('button', { name: /send anyway/i })).toBeNull()
     expect(screen.queryByText(/waking/i)).toBeNull()

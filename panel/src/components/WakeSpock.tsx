@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 
 const POLL_MS = 1000
+const TOKEN_SETTLE_MS = 1000 // token must be unchanged this long before polling uses it
+const STATUS_TIMEOUT_MS = 5000
 const LOCKOUT_FALLBACK_MS = 60_000 // matches server auth lockout default
 const TOKEN_REJECTED = 'Wake token rejected'
+const LOCKED_OUT = 'Too many failed attempts, locked out. Wait for the countdown.'
 
 interface Reply {
   status?: string
@@ -47,7 +50,7 @@ function commonError(res: Response, data: Reply): string | null {
   if (res.status === 401) return TOKEN_REJECTED
   if (res.status === 429 && data.status === 'locked_out') {
     startLockout(data.retryAfterMs ?? LOCKOUT_FALLBACK_MS)
-    return 'Too many failed attempts, locked out. Wait for the countdown.'
+    return LOCKED_OUT
   }
   if (res.status === 403 && data.error === 'https_required') return 'Wake SPOCK needs the HTTPS (tailnet) URL'
   return null
@@ -85,9 +88,12 @@ export function WakeSpock() {
   const setToken = (v: string) => { setTokenState(v); save(TOKEN_KEY, v) }
   const setPin = (v: string) => { setPinState(v); save(PIN_KEY, v) }
   const forget = () => { setToken(''); setPin('') }
+  // Token value polling uses: the stored token applies at once, typed edits only after they settle,
+  // so typing a token does not send a status request (and an auth failure) per keystroke.
+  const [settledToken, setSettledToken] = useState(token)
   const [now, setNow] = useState(() => Date.now())
   const [visible, setVisible] = useState(isVisible)
-  // Token that got a 401 on a status poll: polling stays off until the token input changes.
+  // Settled token that got a 401 on a status poll: polling stays off until a different token settles.
   const [rejectedToken, setRejectedToken] = useState<string | null>(null)
   const [windows, setWindows] = useState<Signal<boolean | null> | null>(null)
   const [wsl, setWsl] = useState<Signal<boolean | null> | null>(null)
@@ -102,7 +108,15 @@ export function WakeSpock() {
 
   const secure = typeof window !== 'undefined' && !!window.isSecureContext
   const locked = lockout > now
-  const polling = secure && visible && !!token && !locked && rejectedToken !== token
+  const polling = secure && visible && !!settledToken && !locked && rejectedToken !== settledToken
+
+  useEffect(() => {
+    if (token === settledToken) return
+    // Clearing the token stops polling at once; any other edit waits for typing to pause.
+    if (!token) { setSettledToken(''); return }
+    const id = setTimeout(() => setSettledToken(token), TOKEN_SETTLE_MS)
+    return () => clearTimeout(id)
+  }, [token, settledToken])
 
   useEffect(() => {
     const onVis = () => setVisible(isVisible())
@@ -116,6 +130,14 @@ export function WakeSpock() {
     setNow(Date.now())
     const id = setInterval(() => setNow(Date.now()), 250)
     return () => clearInterval(id)
+  }, [locked])
+
+  // When the lockout ends, drop the lockout text it left behind.
+  useEffect(() => {
+    if (locked) return
+    setStatusError(e => (e === LOCKED_OUT ? '' : e))
+    setWakeMsg(m => (m?.text === LOCKED_OUT ? null : m))
+    setStartMsg(m => (m?.text === LOCKED_OUT ? null : m))
   }, [locked])
 
   const applyStatus = useCallback((s: SpockStatus) => {
@@ -133,29 +155,47 @@ export function WakeSpock() {
     const poll = async () => {
       if (inFlight) return // one request at a time, never stack
       inFlight = true
+      // Per-request abort: unmount/restart aborts it, and so does a timeout, so a hung request
+      // cannot keep inFlight set and block polling forever.
+      const req = new AbortController()
+      const onStop = () => req.abort()
+      ctrl.signal.addEventListener('abort', onStop)
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timedOut = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => { req.abort(); reject(new Error('timeout')) }, STATUS_TIMEOUT_MS)
+      })
       try {
-        const res = await fetch('/api/spock/status', { method: 'GET', headers: authHeaders(token), signal: ctrl.signal })
-        const data = await readJson(res)
+        const { res, data } = await Promise.race([
+          (async () => {
+            const res = await fetch('/api/spock/status', { method: 'GET', headers: authHeaders(settledToken), signal: req.signal })
+            return { res, data: await readJson(res) }
+          })(),
+          timedOut,
+        ])
         if (ctrl.signal.aborted) return
         if (res.ok) {
           setStatusError('')
+          setRejectedToken(null)
           applyStatus(data as unknown as SpockStatus)
           return
         }
         const common = commonError(res, data)
-        if (res.status === 401) setRejectedToken(token)
+        if (res.status === 401) setRejectedToken(settledToken)
         else if (res.status === 429) setNow(Date.now())
         setStatusError(common ?? (res.status === 503 ? 'Status is not configured on the server' : fallback(res, data)))
-      } catch {
-        if (!ctrl.signal.aborted) setStatusError('Status request failed')
+      } catch (err) {
+        if (ctrl.signal.aborted) return
+        setStatusError(err instanceof Error && err.message === 'timeout' ? 'Status request timed out' : 'Status request failed')
       } finally {
+        clearTimeout(timer)
+        ctrl.signal.removeEventListener('abort', onStop)
         inFlight = false
       }
     }
     void poll()
     const id = setInterval(() => { void poll() }, POLL_MS)
     return () => { clearInterval(id); ctrl.abort() }
-  }, [polling, token, applyStatus])
+  }, [polling, settledToken, applyStatus])
 
   const wake = async () => {
     if (!secure || !token) return
@@ -172,7 +212,6 @@ export function WakeSpock() {
       setNow(Date.now())
       if (res.ok && data.status === 'sent') setWakeMsg({ ok: true, text: 'Sent' })
       else if (res.status === 503) setWakeMsg({ ok: false, text: 'Wake is not configured on the server' })
-      else if (res.status === 409) setWakeMsg({ ok: false, text: 'A wake is already running' })
       else if (res.status === 500 && data.error === 'steps_missing_pin') setWakeMsg({ ok: false, text: 'Configured steps contain no $PIN text step' })
       else setWakeMsg({ ok: false, text: commonError(res, data) ?? fallback(res, data) })
     } catch {
