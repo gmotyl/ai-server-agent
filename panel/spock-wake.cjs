@@ -52,6 +52,10 @@ function encodeSteps(steps, pin = '') {
 // 1.5 s later the PIN field takes the typed PIN, then Enter.
 const DEFAULT_PIN_STEPS = [{ key: HID.SPACE }, { pause: 1500 }, { text: '$PIN' }, { key: HID.ENTER }];
 const WAKE_STEPS = [{ key: HID.SPACE }];
+// Win+R, type the fixed command, Enter: clears a hung WSL VM that StartWSL alone cannot.
+// Needs Windows unlocked; the command text is fixed here, never taken from a request.
+const HID_R = 0x15;
+const WSL_SHUTDOWN_STEPS = [{ gui: HID_R }, { pause: 1000 }, { text: 'wsl --shutdown' }, { pause: 300 }, { key: HID.ENTER }];
 
 // --- Waker ---
 
@@ -158,7 +162,20 @@ function createWaker(deps) {
     return { status: 'sent' };
   }
 
-  return { wake, ready };
+  // Types `wsl --shutdown` into Win+R on SPOCK (needs only the key and ESP_IP, not custom steps).
+  async function shutdownWsl() {
+    if (!(key && cfg.ESP_IP)) return { status: 'not_configured' };
+    try {
+      await sendUdp(sealFrame(key, nextCounter(), encodeSteps(WSL_SHUTDOWN_STEPS)));
+    } catch (err) {
+      baseLog(`spock-wake: wsl-shutdown frame not sent: ${err && err.message ? err.message : err}`);
+      return { status: 'not_sent' };
+    }
+    baseLog('spock-wake: wsl-shutdown frame sent');
+    return { status: 'sent' };
+  }
+
+  return { wake, shutdownWsl, ready };
 }
 
 // --- HTTP ---
@@ -199,10 +216,13 @@ function bearerOk(req, expected) {
 }
 
 // The only method each route accepts; any other path under /api/spock is a 404.
-const ROUTES = { '/api/spock/wake': 'POST', '/api/spock/status': 'GET', '/api/spock/start-wsl': 'POST' };
+const ROUTES = { '/api/spock/wake': 'POST', '/api/spock/status': 'GET', '/api/spock/start-wsl': 'POST', '/api/spock/restart-wsl': 'POST' };
 const START_WSL_HTTP = { started: 200, windows_down: 409, failed: 502, not_configured: 503 };
 
-function createWakeHandler({ waker, prober, token, allowedHosts = [], now = Date.now, log = () => {}, maxFails = 5, lockMs = 60000 }) {
+// Time for `wsl --shutdown` to finish before the StartWSL task runs.
+const RESTART_DELAY_MS = 15000;
+
+function createWakeHandler({ waker, prober, token, allowedHosts = [], now = Date.now, log = () => {}, maxFails = 5, lockMs = 60000, schedule = setTimeout, restartDelayMs = RESTART_DELAY_MS }) {
   const fails = new Map(); // ip -> {n, until, at}; bounded by MAX_FAIL_IPS
   const MAX_FAIL_IPS = 1000;
 
@@ -285,6 +305,7 @@ function createWakeHandler({ waker, prober, token, allowedHosts = [], now = Date
 
     if (pathname === '/api/spock/status') return handleStatus(res);
     if (pathname === '/api/spock/start-wsl') return handleStartWsl(res);
+    if (pathname === '/api/spock/restart-wsl') return handleRestartWsl(res);
 
     if (!/^application\/json/i.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected JSON' });
     let body;
@@ -334,8 +355,32 @@ function createWakeHandler({ waker, prober, token, allowedHosts = [], now = Date
     }
   }
 
+  // ESP types `wsl --shutdown`, then StartWSL runs after restartDelayMs. Answers 202 once the
+  // frame is sent; the live status shows WSL coming back. Body ignored: the command is fixed.
+  async function handleRestartWsl(res) {
+    if (!prober || !waker || !waker.shutdownWsl) return send(res, 503, { status: 'not_configured' });
+    try {
+      const s = await prober.status();
+      if (!s || !s.windows) return send(res, 409, { status: 'windows_down' });
+      // keystrokes would land on the lock screen
+      if (s.locked === true) return send(res, 409, { status: 'screen_locked' });
+      const r = await waker.shutdownWsl();
+      if (r.status !== 'sent') return send(res, r.status === 'not_configured' ? 503 : 502, { status: r.status });
+      schedule(() => {
+        Promise.resolve()
+          .then(() => prober.startWsl())
+          .then((x) => log(`spock-restart-wsl: start-wsl ${x && x.status}`))
+          .catch((err) => log('spock-restart-wsl: start-wsl error', err && err.message ? String(err.message) : 'error'));
+      }, restartDelayMs);
+      return send(res, 202, { status: 'restarting' });
+    } catch (err) {
+      log('spock-restart-wsl: error', err && err.message ? String(err.message) : 'error');
+      return send(res, 500, { error: 'Restart failed' });
+    }
+  }
+
   handle._failsSize = () => fails.size;
   return handle;
 }
 
-module.exports = { sealFrame, encodeSteps, createWaker, createWakeHandler, isWakePath, DEFAULT_PIN_STEPS };
+module.exports = { sealFrame, encodeSteps, createWaker, createWakeHandler, isWakePath, DEFAULT_PIN_STEPS, WSL_SHUTDOWN_STEPS };

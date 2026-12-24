@@ -631,3 +631,90 @@ test('new routes enforce host, origin and https', async () => {
     assert.equal(prober.statusCalls + prober.startCalls, 0);
   }
 });
+
+// --- restart-wsl route ---
+
+const RESTART = '/api/spock/restart-wsl';
+
+function restartHandler(env, prober, over = {}) {
+  const jobs = [];
+  const logs = [];
+  const h = handlerFor(env, { prober, schedule: (fn, ms) => jobs.push({ fn, ms }), log: (...a) => logs.push(a.join(' ')), ...over });
+  return { h, jobs, logs };
+}
+
+test('restart-wsl types wsl --shutdown via the ESP, then schedules start-wsl', async () => {
+  const env = fakeEnv();
+  const prober = fakeProber();
+  const { h, jobs, logs } = restartHandler(env, prober);
+  const res = fakeRes();
+  await h(fakeReq({ url: RESTART, headers: { 'content-type': undefined } }), res);
+  assert.equal(res.status, 202);
+  assert.equal(JSON.parse(res.body).status, 'restarting');
+  assert.equal(env.sent.length, 1);
+  const pt = open(env.sent[0].buf, KEY_HEX);
+  assert.deepEqual(pt, wake.encodeSteps(wake.WSL_SHUTDOWN_STEPS));
+  assert.match(pt.toString('latin1'), /wsl --shutdown/);
+  // start-wsl only after the delay
+  assert.equal(prober.startCalls, 0);
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].ms, 15000);
+  jobs[0].fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(prober.startCalls, 1);
+  assert.ok(logs.some((l) => /start-wsl started/.test(l)));
+});
+
+test('restart-wsl refuses when Windows is down or the screen is locked', async () => {
+  for (const [status, want] of [[{ windows: false, wsl: false, locked: null }, 'windows_down'], [{ windows: true, wsl: false, locked: true }, 'screen_locked']]) {
+    const env = fakeEnv();
+    const prober = fakeProber({ status });
+    const { h, jobs } = restartHandler(env, prober);
+    const res = fakeRes();
+    await h(fakeReq({ url: RESTART }), res);
+    assert.equal(res.status, 409, want);
+    assert.equal(JSON.parse(res.body).status, want);
+    assert.equal(env.sent.length, 0);
+    assert.equal(jobs.length, 0);
+  }
+});
+
+test('restart-wsl: not configured or frame not sent', async () => {
+  const none = fakeRes();
+  await handlerFor(fakeEnv())(fakeReq({ url: RESTART }), none);
+  assert.equal(none.status, 503);
+
+  const noKey = fakeEnv({ config: { FRAME_KEY: '' } });
+  const r1 = restartHandler(noKey, fakeProber());
+  const res1 = fakeRes();
+  await r1.h(fakeReq({ url: RESTART }), res1);
+  assert.equal(res1.status, 503);
+  assert.equal(r1.jobs.length, 0);
+
+  const failing = fakeEnv({ sendError: new Error('net down') });
+  const r2 = restartHandler(failing, fakeProber());
+  const res2 = fakeRes();
+  await r2.h(fakeReq({ url: RESTART }), res2);
+  assert.equal(res2.status, 502);
+  assert.equal(JSON.parse(res2.body).status, 'not_sent');
+  assert.equal(r2.jobs.length, 0);
+});
+
+test('restart-wsl needs token, POST and https', async () => {
+  const env = fakeEnv();
+  const prober = fakeProber();
+  const { h, jobs } = restartHandler(env, prober);
+  for (const [req, code] of [
+    [{ method: 'GET', url: RESTART }, 405],
+    [{ url: RESTART, headers: { authorization: 'Bearer wrong' } }, 401],
+    [{ url: RESTART, headers: { origin: 'http://foundation1:3000' } }, 403],
+    [{ url: RESTART, headers: { host: 'evil.example' } }, 403],
+  ]) {
+    const res = fakeRes();
+    await h(fakeReq(req), res);
+    assert.equal(res.status, code, JSON.stringify(req));
+  }
+  assert.equal(env.sent.length, 0);
+  assert.equal(jobs.length, 0);
+  assert.equal(prober.statusCalls, 0);
+});

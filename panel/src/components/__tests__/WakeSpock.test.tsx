@@ -17,11 +17,12 @@ const UP = { windows: true, wsl: true, locked: false, at: 0 }
 const WIN_DOWN = { windows: false, wsl: false, locked: null, at: 0 }
 
 // Routes fetch by URL; status defaults to everything up so polling never hits the network.
-function mockApi(handlers: Partial<Record<'status' | 'wake' | 'start', Handler>> = {}) {
+function mockApi(handlers: Partial<Record<'status' | 'wake' | 'start' | 'restart', Handler>> = {}) {
   const fetchMock = vi.fn((url: string, init: RequestInit = {}) => {
     if (url === '/api/spock/status') return Promise.resolve(handlers.status ? handlers.status(init) : jsonResponse(200, UP))
     if (url === '/api/spock/wake') return Promise.resolve(handlers.wake ? handlers.wake(init) : jsonResponse(200, { status: 'sent' }))
     if (url === '/api/spock/start-wsl') return Promise.resolve(handlers.start ? handlers.start(init) : jsonResponse(200, { status: 'started' }))
+    if (url === '/api/spock/restart-wsl') return Promise.resolve(handlers.restart ? handlers.restart(init) : jsonResponse(202, { status: 'restarting' }))
     return Promise.reject(new Error(`unexpected ${url}`))
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -375,6 +376,61 @@ describe('WakeSpock', () => {
     reply = jsonResponse(503, { status: 'not_configured' })
     await act(async () => { fireEvent.click(button(/start wsl/i)) })
     expect(screen.getByText(/not configured/i)).toBeTruthy()
+  })
+
+  it('reset hung WSL confirms, posts restart-wsl and shows progress', async () => {
+    const fetchMock = mockApi()
+    const confirm = vi.fn(() => true)
+    vi.stubGlobal('confirm', confirm)
+    localStorage.setItem('spockWakeToken', 'tok')
+    render(<WakeSpock />)
+    await tick(0)
+    expect(button(/reset hung wsl/i).disabled).toBe(false)
+    await act(async () => { fireEvent.click(button(/reset hung wsl/i)) })
+    expect(confirm).toHaveBeenCalledOnce()
+    const [[, init]] = calls(fetchMock, '/api/spock/restart-wsl')
+    expect(init.method).toBe('POST')
+    expect((init.headers as Record<string, string>).Authorization).toBe('Bearer tok')
+    expect(screen.getByText(/resetting/i)).toBeTruthy()
+  })
+
+  it('reset hung WSL does nothing when the confirm is cancelled', async () => {
+    const fetchMock = mockApi()
+    vi.stubGlobal('confirm', vi.fn(() => false))
+    localStorage.setItem('spockWakeToken', 'tok')
+    render(<WakeSpock />)
+    await tick(0)
+    await act(async () => { fireEvent.click(button(/reset hung wsl/i)) })
+    expect(calls(fetchMock, '/api/spock/restart-wsl')).toHaveLength(0)
+  })
+
+  it('reset hung WSL is disabled while the screen is locked or Windows is down', async () => {
+    let status: { windows: boolean; wsl: boolean; locked: boolean | null; at: number } = { ...UP, locked: true }
+    mockApi({ status: () => jsonResponse(200, status) })
+    localStorage.setItem('spockWakeToken', 'tok')
+    render(<WakeSpock />)
+    await tick(0)
+    expect(button(/reset hung wsl/i).disabled).toBe(true)
+    status = WIN_DOWN
+    await tick(1000)
+    expect(button(/reset hung wsl/i).disabled).toBe(true)
+    status = UP
+    await tick(1000)
+    expect(button(/reset hung wsl/i).disabled).toBe(false)
+  })
+
+  it('reset hung WSL shows server errors', async () => {
+    let reply = jsonResponse(409, { status: 'screen_locked' })
+    mockApi({ restart: () => reply })
+    vi.stubGlobal('confirm', vi.fn(() => true))
+    localStorage.setItem('spockWakeToken', 'tok')
+    render(<WakeSpock />)
+    await tick(0)
+    await act(async () => { fireEvent.click(button(/reset hung wsl/i)) })
+    expect(screen.getByText(/screen is locked/i)).toBeTruthy()
+    reply = jsonResponse(502, { status: 'not_sent' })
+    await act(async () => { fireEvent.click(button(/reset hung wsl/i)) })
+    expect(screen.getByText(/esp keyboard/i)).toBeTruthy()
   })
 
   it('no cancel, send anyway or cooldown UI', async () => {
