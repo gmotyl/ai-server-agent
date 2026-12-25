@@ -19,6 +19,7 @@ lockout; see below). Each accepts one method; another method is 405, an unknown 
 | `POST /api/spock/wake` | `200 {"status":"sent"}`; `400` invalid JSON or invalid PIN; `413` body over 1024 bytes; `415` `Content-Type` not `application/json`; `500 steps_missing_pin` (PIN given, steps have no `$PIN`); `502 not_sent` (sealing or sending failed); `503 not_configured` |
 | `GET /api/spock/status` | `200 {"windows":bool,"wsl":bool,"locked":true\|false\|null,"at":ms}` |
 | `POST /api/spock/start-wsl` | `200 started`; `409 windows_down`; `502 failed`; `503 not_configured` |
+| `POST /api/spock/restart-wsl` | `202 restarting`; `409 windows_down` / `screen_locked`; `502 not_sent`; `503 not_configured` |
 | `POST /api/spock/reboot` | `200 rebooting`; `409 windows_down`; `502 failed`; `503 not_configured` |
 
 ### Wake (send-and-forget)
@@ -63,6 +64,17 @@ until that older in-flight run ends (up to the 10 s SSH timeout) plus the fresh 
 down (cached probe) → `409 windows_down`; otherwise `ssh … start-wsl` → `started` on exit 0,
 `502 failed` otherwise. It does not wait for the WSL panel; the **WSL panel** row shows when it
 is up.
+
+### Reset hung WSL
+
+`POST /api/spock/restart-wsl` (body ignored) handles a hung WSL VM, where `start-wsl` returns 0
+but WSL never comes back (it drops out of Tailscale). It needs `FRAME_KEY`/`ESP_IP` and the prober.
+Windows down → `409 windows_down`. Screen locked (`locked === true`) → `409 screen_locked`, because
+the keystrokes would land on the lock screen. If the lock state is unknown, it goes ahead.
+Otherwise the ESP types Win+R, `wsl --shutdown`, Enter (`WSL_SHUTDOWN_STEPS`: the text is fixed in
+the server, never taken from the request). It answers `202 restarting` once the frame is sent, and
+runs `start-wsl` 15 s later (its result is only logged). Frame send error → `502 not_sent`. The
+panel button is **Reset hung WSL** and asks for confirmation first.
 
 ### Reboot PC
 

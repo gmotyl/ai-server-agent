@@ -108,6 +108,8 @@ export function WakeSpock() {
   const [startMsg, setStartMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [waking, setWaking] = useState(false)
   const [starting, setStarting] = useState(false)
+  const [restartMsg, setRestartMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const [restarting, setRestarting] = useState(false)
   const [rebootMsg, setRebootMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [rebooting, setRebooting] = useState(false)
   const mounted = useRef(true)
@@ -137,6 +139,7 @@ export function WakeSpock() {
     setStatusError(e => (e === LOCKED_OUT ? '' : e))
     setWakeMsg(m => (m?.text === LOCKED_OUT ? null : m))
     setStartMsg(m => (m?.text === LOCKED_OUT ? null : m))
+    setRestartMsg(m => (m?.text === LOCKED_OUT ? null : m))
     setRebootMsg(m => (m?.text === LOCKED_OUT ? null : m))
   }, [locked])
 
@@ -242,6 +245,30 @@ export function WakeSpock() {
     }
   }
 
+  // ESP types `wsl --shutdown` into Win+R, then the server runs StartWSL ~15 s later.
+  const restartWsl = async () => {
+    if (!secure || !token) return
+    if (!window.confirm('Reset hung WSL on SPOCK? This runs wsl --shutdown (stops every WSL distro) via the ESP keyboard, then starts WSL again.')) return
+    setRestarting(true)
+    setRestartMsg(null)
+    try {
+      const res = await fetch('/api/spock/restart-wsl', { method: 'POST', headers: authHeaders(token) })
+      const data = await readJson(res)
+      if (!mounted.current) return
+      setNow(Date.now())
+      if (res.ok && data.status === 'restarting') setRestartMsg({ ok: true, text: 'Resetting: WSL should be back in about 30s' })
+      else if (data.status === 'windows_down') setRestartMsg({ ok: false, text: 'Windows is down' })
+      else if (data.status === 'screen_locked') setRestartMsg({ ok: false, text: 'Screen is locked: wake with PIN first' })
+      else if (res.status === 502) setRestartMsg({ ok: false, text: 'Could not reach the ESP keyboard' })
+      else if (res.status === 503) setRestartMsg({ ok: false, text: 'Reset WSL is not configured on the server' })
+      else setRestartMsg({ ok: false, text: commonError(res, data) ?? fallback(res, data) })
+    } catch {
+      if (mounted.current) setRestartMsg({ ok: false, text: 'Request failed' })
+    } finally {
+      if (mounted.current) setRestarting(false)
+    }
+  }
+
   const reboot = async () => {
     if (!secure || !token) return
     if (!window.confirm(REBOOT_WARNING)) return
@@ -267,6 +294,8 @@ export function WakeSpock() {
   const wakeDisabled = !secure || !token || locked || waking
   // Windows unknown (no status yet) counts as not up.
   const startDisabled = !secure || !token || locked || starting || windows?.value !== true
+  // Keystrokes need an unlocked screen; unknown lock state is allowed (server re-checks).
+  const restartDisabled = !secure || !token || locked || restarting || windows?.value !== true || screenLock?.value === true
   const rebootDisabled = !secure || !token || locked || rebooting || windows?.value !== true
 
   const upDown = (s: Signal<boolean | null> | null) =>
@@ -341,6 +370,7 @@ export function WakeSpock() {
           <button onClick={() => { void wake() }} disabled={wakeDisabled} className="btn-primary">Wake SPOCK</button>
           <button onClick={() => { void reboot() }} disabled={rebootDisabled} className="btn-ghost text-danger disabled:opacity-50 disabled:cursor-not-allowed">Reboot PC</button>
           <button onClick={() => { void startWsl() }} disabled={startDisabled} className="btn-ghost">Start WSL + panel</button>
+          <button onClick={() => { void restartWsl() }} disabled={restartDisabled} className="btn-ghost">Reset hung WSL</button>
           {(token || pin) && (
             <button onClick={forget} className="btn-ghost">Forget token &amp; PIN</button>
           )}
@@ -348,6 +378,7 @@ export function WakeSpock() {
 
         {wakeMsg && <div className={msgClass(wakeMsg.ok)}>{wakeMsg.text}</div>}
         {startMsg && <div className={msgClass(startMsg.ok)}>{startMsg.text}</div>}
+        {restartMsg && <div className={msgClass(restartMsg.ok)}>{restartMsg.text}</div>}
         {rebootMsg && <div className={msgClass(rebootMsg.ok)}>{rebootMsg.text}</div>}
         {locked && (
           <div className="text-[0.75rem] text-txt-3">
