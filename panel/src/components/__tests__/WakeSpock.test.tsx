@@ -17,11 +17,12 @@ const UP = { windows: true, wsl: true, locked: false, at: 0 }
 const WIN_DOWN = { windows: false, wsl: false, locked: null, at: 0 }
 
 // Routes fetch by URL; status defaults to everything up so polling never hits the network.
-function mockApi(handlers: Partial<Record<'status' | 'wake' | 'start', Handler>> = {}) {
+function mockApi(handlers: Partial<Record<'status' | 'wake' | 'start' | 'reboot', Handler>> = {}) {
   const fetchMock = vi.fn((url: string, init: RequestInit = {}) => {
     if (url === '/api/spock/status') return Promise.resolve(handlers.status ? handlers.status(init) : jsonResponse(200, UP))
     if (url === '/api/spock/wake') return Promise.resolve(handlers.wake ? handlers.wake(init) : jsonResponse(200, { status: 'sent' }))
     if (url === '/api/spock/start-wsl') return Promise.resolve(handlers.start ? handlers.start(init) : jsonResponse(200, { status: 'started' }))
+    if (url === '/api/spock/reboot') return Promise.resolve(handlers.reboot ? handlers.reboot(init) : jsonResponse(200, { status: 'rebooting' }))
     return Promise.reject(new Error(`unexpected ${url}`))
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -375,6 +376,73 @@ describe('WakeSpock', () => {
     reply = jsonResponse(503, { status: 'not_configured' })
     await act(async () => { fireEvent.click(button(/start wsl/i)) })
     expect(screen.getByText(/not configured/i)).toBeTruthy()
+  })
+
+  describe('Reboot PC', () => {
+    const renderReady = async () => {
+      localStorage.setItem('spockWakeToken', 'tok')
+      render(<WakeSpock />)
+      await tick(0)
+    }
+    const press = () => act(async () => { fireEvent.click(button(/reboot pc/i)) })
+
+    it('follows the Wake SPOCK button', async () => {
+      await renderReady()
+      expect(button(/wake spock/i).nextElementSibling).toBe(button(/reboot pc/i))
+    })
+
+    it('asks first and sends nothing when declined', async () => {
+      const fetchMock = mockApi()
+      const confirm = vi.fn((_text: string) => false)
+      vi.stubGlobal('confirm', confirm)
+      await renderReady()
+      await press()
+      expect(confirm).toHaveBeenCalledTimes(1)
+      expect(confirm.mock.calls[0][0]).toMatch(/unsaved work will be lost/i)
+      expect(calls(fetchMock, '/api/spock/reboot')).toHaveLength(0)
+    })
+
+    it('posts after confirm and shows the next steps', async () => {
+      const fetchMock = mockApi()
+      vi.stubGlobal('confirm', () => true)
+      await renderReady()
+      await press()
+      const sent = calls(fetchMock, '/api/spock/reboot')
+      expect(sent).toHaveLength(1)
+      expect(sent[0][1].method).toBe('POST')
+      expect((sent[0][1].headers as Record<string, string>).Authorization).toBe('Bearer tok')
+      expect(screen.getByText(/rebooting.*wake spock.*start wsl/i)).toBeTruthy()
+    })
+
+    it('is disabled without a token and while Windows is down', async () => {
+      render(<WakeSpock />)
+      expect(button(/reboot pc/i).disabled).toBe(true)
+      cleanup()
+      mockApi({ status: () => jsonResponse(200, WIN_DOWN) })
+      await renderReady()
+      expect(button(/reboot pc/i).disabled).toBe(true)
+    })
+
+    it('stays enabled while the screen is locked', async () => {
+      mockApi({ status: () => jsonResponse(200, { ...UP, locked: true }) })
+      await renderReady()
+      expect(button(/reboot pc/i).disabled).toBe(false)
+    })
+
+    it('shows errors', async () => {
+      let reply = jsonResponse(409, { status: 'windows_down' })
+      mockApi({ reboot: () => reply })
+      vi.stubGlobal('confirm', () => true)
+      await renderReady()
+      await press()
+      expect(screen.getByText(/windows is down/i)).toBeTruthy()
+      reply = jsonResponse(502, { status: 'failed' })
+      await press()
+      expect(screen.getByText(/reboot not confirmed/i)).toBeTruthy()
+      reply = jsonResponse(503, { status: 'not_configured' })
+      await press()
+      expect(screen.getByText(/reboot is not configured/i)).toBeTruthy()
+    })
   })
 
   it('no cancel, send anyway or cooldown UI', async () => {

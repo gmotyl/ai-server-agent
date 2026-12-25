@@ -12,8 +12,8 @@ const FAST_CACHE_MS = 1000;
 const LOCK_CACHE_MS = 5000;
 const SSH_TIMEOUT_MS = 10000;
 const DEFAULT_SSH_PORT = '2222';
-// The only commands the forced-command script on SPOCK accepts.
-const SSH_VERBS = new Set(['lock-state', 'start-wsl']);
+// The verbs the panel may send; the forced-command script on SPOCK rejects anything it does not know.
+const SSH_VERBS = new Set(['lock-state', 'start-wsl', 'reboot']);
 
 // "host:port" -> { host, port }; garbage falls back to the default target.
 function parseTarget(v) {
@@ -40,7 +40,7 @@ function cached(fn, ttl, now) {
   };
 }
 
-// SSH client for the two fixed verbs. Runs the ssh binary via execFile (no shell); the host
+// SSH client for the fixed verbs. Runs the ssh binary via execFile (no shell); the host
 // key is pinned through UserKnownHostsFile. Resolves { ok, out }: ok = exit 0 within the timeout.
 function createSsh({ config, execFile } = {}) {
   const cfg = config || {};
@@ -184,7 +184,15 @@ function createProber(deps) {
     return { status: r && r.ok ? 'started' : 'failed' };
   }
 
-  return { status, windowsUp, startWsl };
+  // Exit 0 = Windows accepted the restart; it goes down a few seconds later.
+  async function reboot() {
+    if (!ssh.configured) return { status: 'not_configured' };
+    if (!(await windowsUp())) return { status: 'windows_down' };
+    const r = await ssh.run('reboot').catch(() => null);
+    return { status: r && r.ok ? 'rebooting' : 'failed' };
+  }
+
+  return { status, windowsUp, startWsl, reboot };
 }
 
 module.exports = {
