@@ -216,8 +216,9 @@ function bearerOk(req, expected) {
 }
 
 // The only method each route accepts; any other path under /api/spock is a 404.
-const ROUTES = { '/api/spock/wake': 'POST', '/api/spock/status': 'GET', '/api/spock/start-wsl': 'POST', '/api/spock/restart-wsl': 'POST' };
+const ROUTES = { '/api/spock/wake': 'POST', '/api/spock/status': 'GET', '/api/spock/start-wsl': 'POST', '/api/spock/restart-wsl': 'POST', '/api/spock/reboot': 'POST' };
 const START_WSL_HTTP = { started: 200, windows_down: 409, failed: 502, not_configured: 503 };
+const REBOOT_HTTP = { rebooting: 200, windows_down: 409, failed: 502, not_configured: 503 };
 
 // Time for `wsl --shutdown` to finish before the StartWSL task runs.
 const RESTART_DELAY_MS = 15000;
@@ -306,6 +307,7 @@ function createWakeHandler({ waker, prober, token, allowedHosts = [], now = Date
     if (pathname === '/api/spock/status') return handleStatus(res);
     if (pathname === '/api/spock/start-wsl') return handleStartWsl(res);
     if (pathname === '/api/spock/restart-wsl') return handleRestartWsl(res);
+    if (pathname === '/api/spock/reboot') return handleReboot(res);
 
     if (!/^application\/json/i.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected JSON' });
     let body;
@@ -376,6 +378,21 @@ function createWakeHandler({ waker, prober, token, allowedHosts = [], now = Date
     } catch (err) {
       log('spock-restart-wsl: error', err && err.message ? String(err.message) : 'error');
       return send(res, 500, { error: 'Restart failed' });
+    }
+  }
+
+  // The request body is ignored: the SSH verb is fixed by the server. The UI asks for confirmation.
+  async function handleReboot(res) {
+    if (!prober) return send(res, 503, { status: 'not_configured' });
+    try {
+      const r = await prober.reboot();
+      const http = REBOOT_HTTP[r && r.status];
+      if (!http) return send(res, 500, { error: 'Reboot failed' });
+      log(`spock-reboot: ${r.status}`);
+      return send(res, http, { status: r.status });
+    } catch (err) {
+      log('spock-reboot: error', err && err.message ? String(err.message) : 'error');
+      return send(res, 500, { error: 'Reboot failed' });
     }
   }
 

@@ -2,7 +2,7 @@
 
 The panel's **Wake SPOCK** tab wakes the Windows PC SPOCK through an ESP32 BLE keyboard,
 optionally types the Windows PIN, shows SPOCK's live status and can start WSL + the SPOCK panel
-over SSH. It works only over HTTPS (the NAS's `tailscale serve` URL) or localhost; see
+or reboot the PC over SSH. It works only over HTTPS (the NAS's `tailscale serve` URL) or localhost; see
 *HTTPS only*.
 
 Code: `panel/spock-wake.cjs` (waker + HTTP handler), `panel/spock-status.cjs` (probes + SSH
@@ -10,7 +10,7 @@ client), wired in `panel/server.cjs`; UI in `panel/src/components/WakeSpock.tsx`
 
 ## Routes
 
-All three share the same guards (token, allowed `Host`, same origin, HTTPS only, failed-token
+All routes share the same guards (token, allowed `Host`, same origin, HTTPS only, failed-token
 lockout; see below). Each accepts one method; another method is 405, an unknown path under
 `/api/spock/` is 404, and an empty `SPOCK_WAKE_TOKEN` makes every route answer 503.
 
@@ -20,6 +20,7 @@ lockout; see below). Each accepts one method; another method is 405, an unknown 
 | `GET /api/spock/status` | `200 {"windows":bool,"wsl":bool,"locked":true\|false\|null,"at":ms}` |
 | `POST /api/spock/start-wsl` | `200 started`; `409 windows_down`; `502 failed`; `503 not_configured` |
 | `POST /api/spock/restart-wsl` | `202 restarting`; `409 windows_down` / `screen_locked`; `502 not_sent`; `503 not_configured` |
+| `POST /api/spock/reboot` | `200 rebooting`; `409 windows_down`; `502 failed`; `503 not_configured` |
 
 ### Wake (send-and-forget)
 
@@ -75,13 +76,24 @@ the server, never taken from the request). It answers `202 restarting` once the 
 runs `start-wsl` 15 s later (its result is only logged). Frame send error → `502 not_sent`. The
 panel button is **Reset hung WSL** and asks for confirmation first.
 
+### Reboot PC
+
+`POST /api/spock/reboot` (body ignored) runs `ssh … reboot`, a forced Windows restart after 5 s
+(`shutdown /r /t 5 /f`): every program and WSL session is closed and unsaved work is lost. It works
+on a locked screen. The button asks for confirmation first; the route itself does not. `rebooting`
+means Windows accepted the restart; `502 failed` can also mean the SSH call timed out, so check the
+**Windows** row before retrying. WSL does not start by itself afterwards: wake SPOCK with the PIN,
+then press **Start WSL + panel**.
+
+The verb needs the current `docs/spock-ctl.ps1` on SPOCK; an older copy rejects it (`502 failed`).
+
 ### SSH client
 
 The panel runs the `ssh` binary (the Docker image installs `openssh-client`; a bare-metal
 host needs `ssh` on `PATH`) via `execFile` (no shell) with `-i SPOCK_SSH_KEY -p SPOCK_SSH_PORT
 -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes
 -o UserKnownHostsFile=SPOCK_SSH_KNOWN_HOSTS SPOCK_SSH_USER@SPOCK_SSH_HOST <verb>`, killed after
-10 s. The verb is a constant (`lock-state` or `start-wsl`) chosen by the server, never user input.
+10 s. The verb is a constant (`lock-state`, `start-wsl` or `reboot`) chosen by the server, never user input.
 
 ## Configuration
 

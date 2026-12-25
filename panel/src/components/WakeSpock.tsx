@@ -4,6 +4,7 @@ const POLL_MS = 1000
 const STATUS_TIMEOUT_MS = 5000
 const LOCKOUT_FALLBACK_MS = 60_000 // matches server auth lockout default
 const TOKEN_REJECTED = 'Wake token rejected'
+const REBOOT_WARNING = 'Reboot the SPOCK PC?\n\nAll programs and WSL sessions will be closed by force. Unsaved work will be lost.\n\nAfterwards: Wake SPOCK with the PIN, then Start WSL + panel.'
 const LOCKED_OUT = 'Too many failed attempts, locked out. Wait for the countdown.'
 
 interface Reply {
@@ -109,6 +110,8 @@ export function WakeSpock() {
   const [starting, setStarting] = useState(false)
   const [restartMsg, setRestartMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [restarting, setRestarting] = useState(false)
+  const [rebootMsg, setRebootMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const [rebooting, setRebooting] = useState(false)
   const mounted = useRef(true)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
 
@@ -137,6 +140,7 @@ export function WakeSpock() {
     setWakeMsg(m => (m?.text === LOCKED_OUT ? null : m))
     setStartMsg(m => (m?.text === LOCKED_OUT ? null : m))
     setRestartMsg(m => (m?.text === LOCKED_OUT ? null : m))
+    setRebootMsg(m => (m?.text === LOCKED_OUT ? null : m))
   }, [locked])
 
   const applyStatus = useCallback((s: SpockStatus) => {
@@ -265,11 +269,34 @@ export function WakeSpock() {
     }
   }
 
+  const reboot = async () => {
+    if (!secure || !token) return
+    if (!window.confirm(REBOOT_WARNING)) return
+    setRebooting(true)
+    setRebootMsg(null)
+    try {
+      const res = await fetch('/api/spock/reboot', { method: 'POST', headers: authHeaders(token) })
+      const data = await readJson(res)
+      if (!mounted.current) return
+      setNow(Date.now())
+      if (res.ok && data.status === 'rebooting') setRebootMsg({ ok: true, text: 'Rebooting. When Windows is back up: Wake SPOCK with the PIN, then Start WSL + panel.' })
+      else if (data.status === 'windows_down') setRebootMsg({ ok: false, text: 'Windows is down' })
+      else if (data.status === 'failed') setRebootMsg({ ok: false, text: 'Reboot not confirmed: watch the Windows row before trying again' })
+      else if (data.status === 'not_configured') setRebootMsg({ ok: false, text: 'Reboot is not configured on the server' })
+      else setRebootMsg({ ok: false, text: commonError(res, data) ?? fallback(res, data) })
+    } catch {
+      if (mounted.current) setRebootMsg({ ok: false, text: 'Request failed: watch the Windows row before trying again' })
+    } finally {
+      if (mounted.current) setRebooting(false)
+    }
+  }
+
   const wakeDisabled = !secure || !token || locked || waking
   // Windows unknown (no status yet) counts as not up.
   const startDisabled = !secure || !token || locked || starting || windows?.value !== true
   // Keystrokes need an unlocked screen; unknown lock state is allowed (server re-checks).
   const restartDisabled = !secure || !token || locked || restarting || windows?.value !== true || screenLock?.value === true
+  const rebootDisabled = !secure || !token || locked || rebooting || windows?.value !== true
 
   const upDown = (s: Signal<boolean | null> | null) =>
     !s || s.value === null ? 'unknown' : `${s.value ? 'up' : 'down'} for ${secs(now - s.since)}`
@@ -341,6 +368,7 @@ export function WakeSpock() {
 
         <div className="flex flex-wrap items-center gap-2">
           <button onClick={() => { void wake() }} disabled={wakeDisabled} className="btn-primary">Wake SPOCK</button>
+          <button onClick={() => { void reboot() }} disabled={rebootDisabled} className="btn-ghost text-danger disabled:opacity-50 disabled:cursor-not-allowed">Reboot PC</button>
           <button onClick={() => { void startWsl() }} disabled={startDisabled} className="btn-ghost">Start WSL + panel</button>
           <button onClick={() => { void restartWsl() }} disabled={restartDisabled} className="btn-ghost">Reset hung WSL</button>
           {(token || pin) && (
@@ -351,6 +379,7 @@ export function WakeSpock() {
         {wakeMsg && <div className={msgClass(wakeMsg.ok)}>{wakeMsg.text}</div>}
         {startMsg && <div className={msgClass(startMsg.ok)}>{startMsg.text}</div>}
         {restartMsg && <div className={msgClass(restartMsg.ok)}>{restartMsg.text}</div>}
+        {rebootMsg && <div className={msgClass(rebootMsg.ok)}>{rebootMsg.text}</div>}
         {locked && (
           <div className="text-[0.75rem] text-txt-3">
             All requests are locked for {countdown(lockout - now)} after failed token attempts.

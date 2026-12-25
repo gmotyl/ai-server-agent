@@ -6,7 +6,7 @@ description: Recover spock-wsl (SPOCK panel / WSL on the spock Windows PC) when 
 # Restart spock-wsl
 
 How it fits together:
-- Windows host: `100.70.41.116`. SSH runs on port 2222 as `SPOCK_SSH_USER` with `data/spock-ssh-key`. The key is limited to the two commands in `docs/spock-ctl.ps1`, `start-wsl` and `lock-state`. It can't reboot or reset WSL.
+- Windows host: `100.70.41.116`. SSH runs on port 2222 as `SPOCK_SSH_USER` with `data/spock-ssh-key`. The key is limited to the fixed verbs in `docs/spock-ctl.ps1`; besides `start-wsl` and `lock-state` these include `restart-wsl` (works on a locked screen) and `reboot`.
 - spock-wsl: `100.106.176.55`, panel on port `3010`. If WSL is down, this whole address drops out of Tailscale.
 - ESP32 waker: a USB keyboard on spock, reached by UDP frames (`panel/spock-wake.cjs`, `FRAME_KEY` / `ESP_IP` in `config/agent.conf`, counter `data/spock-wake-counter`). It can press Win+R and type commands, but only while Windows is **unlocked**.
 
@@ -30,7 +30,7 @@ Running only `start-wsl` does nothing when WSL is hung. `wsl --shutdown` has to 
 
 Do this only if the steps above fail, and **ask the user first**. It force-closes all apps on spock:
 
-    node .claude/skills/reboot-spock-wsl/esp-type.cjs "shutdown /r /t 10 /f"
+    the panel's **Reboot PC** button, or the `reboot` verb over the same SSH call as in `restart.sh`
 
 After the reboot, Windows comes back at the lock screen. Wake it with the PIN (panel Wake button), then run `restart.sh` again.
 
