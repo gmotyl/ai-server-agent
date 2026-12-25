@@ -468,15 +468,17 @@ test('oversized body: client receives 413 over a real socket', async () => {
 
 // --- Status and start-wsl routes ---
 
-function fakeProber({ status, start } = {}) {
-  const p = { statusCalls: 0, startCalls: 0 };
+function fakeProber({ status, start, reboot } = {}) {
+  const p = { statusCalls: 0, startCalls: 0, rebootCalls: 0 };
   p.status = async () => { p.statusCalls++; return status || { windows: true, wsl: false, locked: false, at: 123 }; };
   p.startWsl = async () => { p.startCalls++; return { status: start || 'started' }; };
+  p.reboot = async () => { p.rebootCalls++; return { status: reboot || 'rebooting' }; };
   return p;
 }
 
 const STATUS = '/api/spock/status';
 const START = '/api/spock/start-wsl';
+const REBOOT = '/api/spock/reboot';
 
 test('wake without key or ESP_IP is not_configured (503)', async () => {
   for (const config of [{ FRAME_KEY: '' }, { ESP_IP: '' }]) {
@@ -630,4 +632,39 @@ test('new routes enforce host, origin and https', async () => {
     assert.equal(off.status, 503);
     assert.equal(prober.statusCalls + prober.startCalls, 0);
   }
+});
+
+test('reboot maps prober results to 200/409/502/503', async () => {
+  for (const [reboot, code] of [['rebooting', 200], ['windows_down', 409], ['failed', 502], ['not_configured', 503]]) {
+    const env = fakeEnv();
+    const prober = fakeProber({ reboot });
+    const res = fakeRes();
+    await handlerFor(env, { prober })(fakeReq({ url: REBOOT, headers: { 'content-type': undefined } }), res);
+    assert.equal(res.status, code, reboot);
+    assert.equal(JSON.parse(res.body).status, reboot);
+    assert.equal(prober.rebootCalls, 1);
+    assert.equal(prober.startCalls, 0);
+    assert.equal(env.sent.length, 0);
+  }
+  const none = fakeRes();
+  await handlerFor(fakeEnv())(fakeReq({ url: REBOOT }), none);
+  assert.equal(none.status, 503);
+});
+
+test('reboot enforces method, token, host and https', async () => {
+  const prober = fakeProber();
+  const h = handlerFor(fakeEnv(), { prober });
+  for (const [req, code] of [
+    [{ method: 'GET' }, 405],
+    [{ headers: { authorization: 'Bearer wrong' } }, 401],
+    [{ headers: { host: 'evil.example' } }, 403],
+    [{ headers: { origin: 'https://evil.example' } }, 403],
+    [{ headers: { origin: 'http://foundation1:3000' } }, 403],
+    [{ headers: { origin: undefined } }, 403],
+  ]) {
+    const res = fakeRes();
+    await h(fakeReq({ url: REBOOT, ...req }), res);
+    assert.equal(res.status, code, JSON.stringify(req));
+  }
+  assert.equal(prober.rebootCalls, 0);
 });

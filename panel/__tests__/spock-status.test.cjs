@@ -362,3 +362,23 @@ test('startWsl returns windows_down, started or failed', async () => {
   const slow = make({ config: SSH_CFG, execFile: fakeExecFile([{ err: timeoutErr() }]) });
   assert.deepEqual(await slow.prober.startWsl(), { status: 'failed' });
 });
+
+test('reboot returns windows_down, rebooting or failed', async () => {
+  const down = make({ config: SSH_CFG, net: fakeNet('error') });
+  assert.deepEqual(await down.prober.reboot(), { status: 'windows_down' });
+  assert.equal(down.execFile.calls.length, 0);
+
+  const ok = make({ config: SSH_CFG, execFile: fakeExecFile([{ out: '' }]) });
+  assert.deepEqual(await ok.prober.reboot(), { status: 'rebooting' });
+  assert.equal(ok.execFile.calls.length, 1);
+  assert.equal(ok.execFile.calls[0].args.at(-1), 'reboot');
+
+  const fail = make({ config: SSH_CFG, execFile: fakeExecFile([{ err: exitErr(2) }]) });
+  assert.deepEqual(await fail.prober.reboot(), { status: 'failed' });
+});
+
+test('reboot without SSH config is not_configured', async () => {
+  const e = make({ config: {} });
+  assert.deepEqual(await e.prober.reboot(), { status: 'not_configured' });
+  assert.equal(e.execFile.calls.length, 0);
+});
