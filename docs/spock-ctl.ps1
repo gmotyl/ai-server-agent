@@ -42,11 +42,11 @@ switch -CaseSensitive -Exact ($verb) {
         exit 0
     }
     'restart-wsl-check' {
-        & 'C:\Users\gmoty\bin\repair-spock-wsl.ps1'
+        & "$env:USERPROFILE\bin\repair-spock-wsl.ps1"
         exit $LASTEXITCODE
     }
     'restart-wsl' {
-        & 'C:\Users\gmoty\bin\repair-spock-wsl.ps1' -Yes
+        & "$env:USERPROFILE\bin\repair-spock-wsl.ps1" -Yes
         exit $LASTEXITCODE
     }
     'reboot' {
